@@ -1,0 +1,1575 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""bot.py - avisos de novedades de hispashare.org en Telegram.
+
+Flujo, en una frase: cada POLL_MINUTOS se pide la primera pagina de /titles
+ordenada por updated_at, se compara con lo que hay en SQLite y solo se avisa de
+los ficheros nuevos (por hash eD2K), en forma de ficha con portada y con un
+boton para mandarla al *arr que toque.
+
+Decisiones que conviene saber antes de tocar nada:
+
+* **Solo novedades.** No hay catalogo: lo que no se ha visto en una pasada no se
+  recupera nunca. El marcador (`updated_at` del ultimo titulo procesado) hace
+  que una pasada normal cueste una sola peticion, y el hash eD2K evita repetir
+  el aviso cuando la web solo reordena releases.
+* **Un aviso por novedad**, no por ficha: si una serie publica T03E01..E05 de
+  golpe, el aviso habla solo de lo ultimo (el resto, en los botones); si una
+  pelicula antigua reaparece con ocho releases, el aviso enseña la de hoy y no
+  la 2160p de hace meses; si ya se aviso, no.
+* **La base manda.** La primera vez se siembra en silencio (o se avisan los
+  SEMILLA_NOTIFICAR titulos mas nuevos) para no escupir medio catalogo.
+* **Cazar es opcional.** Con CAZAR_RELEASE=1, al pulsar el boton se busca en el
+  *arr la release cuyo guid lleva el hash eD2K avisado y se descarga esa; si no
+  aparece, se fabrica el magnet de mularr con el elink y se empuja con
+  /release/push. Si ni asi, se lanza una busqueda normal.
+* **Se navega sin salir del mensaje.** El aviso solo lleva el boton de lo
+  anunciado; el resto de la ficha (sinopsis y todas las releases, con un boton
+  por release) se abre con el boton "Ficha completa", que **reescribe el propio
+  mensaje** en vez de mandar uno nuevo. Telegram no tiene forma de saltar a un
+  mensaje, pero asi no hace falta: la conversacion no se mueve y se puede seguir
+  bajando por los avisos pendientes sin perder el punto.
+* **Una release es un bloque, no un fichero.** Misma release, mismos codecs,
+  mismo ripper y misma temporada (`hispashare.releases`): los anillos de poder
+  son 88 ficheros y 7 releases; sensacion de vivir, 208 ficheros y 7. El boton
+  de una release encarga todos sus ficheros de una vez, y por eso el aviso (que
+  cuenta un episodio suelto) lleva un boton por episodio nuevo y la ficha lleva
+  uno por release.
+
+Uso:
+    python bot.py                  # el bot (long polling)
+    python bot.py --preview        # pinta los 5 avisos mas recientes y sale
+    python bot.py --preview 10 --plano
+    python bot.py --ficha          # la ficha del ultimo titulo, por paginas
+    python bot.py --ficha 3460     # la ficha de un title_id concreto
+    python bot.py --sembrar        # apunta lo que hay ahora sin avisar
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import io
+import logging
+import os
+import re
+import sys
+
+from dotenv import load_dotenv
+
+load_dotenv()                   # antes de importar los modulos que leen .env
+
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update  # noqa: E402
+from telegram.constants import ParseMode                                             # noqa: E402
+from telegram.error import BadRequest, Forbidden, TelegramError                      # noqa: E402
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,          # noqa: E402
+                          ContextTypes)
+
+import almacen                                                          # noqa: E402
+import arr                                                              # noqa: E402
+import formato                                                          # noqa: E402
+import hispashare                                                       # noqa: E402
+import novedades                                                        # noqa: E402
+
+LOG = logging.getLogger("hispabot")
+VERSION = "1.3"
+
+
+def _entero(nombre: str, defecto: int) -> int:
+    try:
+        return int(os.getenv(nombre) or defecto)
+    except ValueError:
+        return defecto
+
+
+TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+POLL_MINUTOS = max(1, _entero("POLL_MINUTOS", 15))
+PAGINAS = max(1, _entero("PAGINAS", 2))
+SEMILLA = max(0, _entero("SEMILLA_NOTIFICAR", 3))
+ESPERA_ENVIO = max(0.0, float(os.getenv("ESPERA_ENVIO") or 1.2))
+
+
+# --- deteccion (sin Telegram, para poder probarla desde consola) ------------
+def detectar() -> tuple[list[dict], dict]:
+    """Una pasada por la API: apunta lo nuevo y devuelve los lotes a avisar.
+
+    Cada lote es {"titulo", "ficheros", "etiqueta", "detalle"}. El segundo
+    valor es el resumen de la pasada (semilla, titulos leidos, ficheros
+    nuevos...), que /sondear y el log aprovechan.
+    """
+    anterior_marca = almacen.marcador()
+    semilla = anterior_marca is None
+    titulos = hispashare.recientes(PAGINAS, None if semilla else anterior_marca)
+
+    lotes: list[dict] = []
+    ficheros_nuevos = 0
+    for posicion, titulo in enumerate(titulos):
+        previo = almacen.previo(titulo.id)
+        conocidas = almacen.conocidas(titulo.id)
+        nuevas = [fichero for fichero in titulo.ficheros
+                  if fichero.hash not in conocidas]
+        almacen.apuntar_titulo(titulo)
+        if nuevas:
+            ficheros_nuevos += almacen.apuntar_ficheros(titulo.id, nuevas)
+        if not nuevas:
+            continue
+        if semilla and posicion >= SEMILLA:
+            continue
+        # de una ficha solo interesa lo ultimo publicado: el aviso cuenta la
+        # novedad, no repasa el historico (las otras calidades van en botones).
+        # Vale igual para una serie (manda el capitulo) que para una pelicula
+        # antigua que aparece con ocho releases de golpe (manda la fecha).
+        recientes = novedades.ultima(nuevas)
+        etiqueta, detalle = novedades.clasificar(titulo, recientes, previo)
+        lotes.append({"titulo": titulo, "ficheros": recientes,
+                      "etiqueta": etiqueta, "detalle": detalle})
+
+    # El marcador solo avanza: si la API reordena o borra fichas, no se vuelve
+    # atras (volver atras repetiria avisos ya enviados).
+    marcas = [titulo.actualizado for titulo in titulos if titulo.actualizado]
+    if marcas:
+        ultima = max(marcas)
+        if anterior_marca is None or ultima > anterior_marca:
+            almacen.fijar_estado("marcador", ultima.isoformat())
+
+    resumen = {
+        "semilla": semilla,
+        "titulos": len(titulos),
+        "ficheros": ficheros_nuevos,
+        "lotes": len(lotes),
+    }
+    almacen.fijar_estado("ultima_pasada", almacen.ahora())
+    return lotes, resumen
+
+
+# --- memoria de la sesion: fichas ya vistas ---------------------------------
+#: Ultimas fichas usadas (aviso enviado o ficha abierta), por title_id: sirven
+#: para paginar sin gastar cupo y para no depender de la base al pulsar
+#: "Anadir" en una ficha que llego por /novedades o /buscar.
+_FICHAS: dict[int, object] = {}
+_FICHAS_MAX = 120
+#: La linea de novedad de cada ficha ("♻️ Nueva release: …"), para su ficha.
+_CABECERAS: dict[int, str] = {}
+#: Listas de /novedades y /buscar por mensaje: permiten volver a la lista desde
+#: una ficha reescribiendo el mismo mensaje (ni peticion nueva ni salto abajo).
+_LISTAS: dict[tuple[int, int], tuple[list, str]] = {}
+_LISTAS_MAX = 30
+
+
+def _clave_mensaje(consulta) -> tuple[int, int]:
+    """(chat, mensaje) del boton: identifica el mensaje que se va a reescribir."""
+    mensaje = getattr(consulta, "message", None)
+    return (int(getattr(mensaje, "chat_id", 0) or 0),
+            int(getattr(mensaje, "message_id", 0) or 0))
+
+
+def _recordar_lista(chat_id: int, mensaje_id: int, titulos: list,
+                    cabecera: str) -> None:
+    """Guarda la lista para poder volver a ella desde una ficha."""
+    clave = (int(chat_id or 0), int(mensaje_id or 0))
+    _LISTAS.pop(clave, None)
+    _LISTAS[clave] = (list(titulos), cabecera)
+    while len(_LISTAS) > _LISTAS_MAX:
+        _LISTAS.pop(next(iter(_LISTAS)), None)
+
+
+def _recordar(titulo, cabecera: str = "") -> None:
+    """Deja la ficha en memoria (y tira la mas vieja si hay demasiadas)."""
+    _FICHAS.pop(titulo.id, None)        # reinsertar la deja la ultima
+    _FICHAS[titulo.id] = titulo
+    while len(_FICHAS) > _FICHAS_MAX:
+        _FICHAS.pop(next(iter(_FICHAS)), None)
+    if cabecera:
+        _CABECERAS.pop(titulo.id, None)
+        _CABECERAS[titulo.id] = cabecera
+        while len(_CABECERAS) > _FICHAS_MAX:
+            _CABECERAS.pop(next(iter(_CABECERAS)), None)
+
+
+def _releases_de_la_ficha(titulo) -> list:
+    """Las releases de la ficha, agrupadas: una por bloque de la web.
+
+    Se quitan las BSO sueltas que arrastra la ficha (un disco de musica no es
+    una release de la pelicula), salvo en las fichas de musica, y se agrupan
+    los ficheros por calidad, codecs, ripper y temporada: un boton por release,
+    no por capitulo.
+    """
+    ficheros = formato.distintas(titulo.ficheros)
+    if titulo.tipo != "music":
+        ficheros = [fichero for fichero in ficheros if not fichero.es_musica]
+    return hispashare.releases(ficheros)
+
+
+# --- teclado y envio --------------------------------------------------------
+#: Tope de botones de "añadir" en un aviso: un lote de diez episodios se pide
+#: desde la ficha, que es donde la release entera tiene su boton.
+MAX_BOTONES_AVISO = 6
+#: Cuantos capitulos encarga el boton "ultimos" (ULTIMOS_CAPITULOS en .env).
+ULTIMOS = max(1, _entero("ULTIMOS_CAPITULOS", 3))
+#: Capitulos por pagina del selector. Telegram corta en 100 botones y una ficha
+#: real llega a tener 700 ficheros: ni se leen ni se pulsan de una vez.
+CAPITULOS_PAGINA = 12
+#: A partir de aqui se pregunta antes de encargar o de seguir una serie entera:
+#: un boton no deberia meter trescientos capitulos en seguimiento sin avisar.
+AVISO_FICHEROS = 4
+AVISO_TEMPORADAS = 3
+AVISO_GB = 10
+#: GB decimales, como los tamanos de la web (`novedades.GB`).
+GB = novedades.GB
+
+
+def _temporada_de_boton(titulo, release) -> int | None:
+    """Temporada que se pone en seguimiento al pulsar el boton de Sonarr.
+
+    Vale para una release entera (la ficha) y para un fichero suelto (el
+    aviso): los dos dicen su temporada.
+    """
+    if release.temporada is not None:
+        return int(release.temporada)
+    anunciadas = titulo.temporadas
+    return anunciadas[0] if len(anunciadas) == 1 else None
+
+
+def _etiqueta_boton(release) -> str:
+    """'WEB-DL 1080p x265 · LWTL': la release con lo que la distingue.
+
+    La release sola no basta: una ficha puede tener dos bloques "WEB-DL 1080p"
+    que solo cambian en el codec o el ripper, y sus botones se llamarian igual
+    (se pediria a ciegas). Con el codec y el ripper delante, cada boton se
+    distingue solo, sin tener que recurrir al tamaño.
+    """
+    partes = [release.etiqueta]
+    if release.video and release.video.lower() not in release.etiqueta.lower():
+        partes.append(release.video)
+    texto = " ".join(partes)
+    if release.ripper:
+        texto += f" · {release.ripper}"
+    return texto
+
+
+def _servicio(titulo):
+    """El *arr que gestiona esta ficha: Sonarr si es serie, Radarr si no.
+
+    Todo lo que decide entre Radarr y Sonarr pasa por aqui —el texto del
+    boton, su `callback_data`, que botones salen y a quien se le pide el
+    alta—: si cada sitio mirase el tipo por su cuenta, un dia el boton diria
+    una cosa y el alta haria otra. La regla vive en `Titulo.es_serie`.
+    """
+    return arr.SONARR if titulo.es_serie else arr.RADARR
+
+
+def _texto_boton(titulo, release) -> str:
+    """'➕ Radarr · BDRip 1080p x265 · Gambor' o '➕ Sonarr · T03E01-E08 · …'.
+
+    Es el boton del aviso, que anuncia un fichero suelto: dice el servicio y,
+    si es de serie, los capitulos que abarca, ya en tramos ("T03E01-E08"). Si
+    ni asi cabe en los 64 caracteres de un boton, se queda con la temporada; y
+    si tampoco, solo con la etiqueta. La ficha no usa esto: alli el boton es
+    la cabecera de la release (`formato.titular`).
+    """
+    etiqueta = _etiqueta_boton(release)
+    servicio = _servicio(titulo)
+    if not titulo.es_serie:
+        texto = f"➕ {servicio.titulo} · {etiqueta}"
+        total = int(getattr(release, "total", 1) or 1)
+        if total > 1:
+            texto += f" · {total} ficheros"
+        return texto[:64]
+
+    temporada = _temporada_de_boton(titulo, release)
+    candidatos: list[str] = []
+    rango = formato.episodios(release.capitulos) if release.capitulos else ""
+    # un rango partido ("T07E01, T07E03-E31") ocupa media pantalla en el boton:
+    # ahi se queda la temporada, que el detalle ya esta en el texto de la ficha
+    if rango and "," not in rango:
+        candidatos.append(f"➕ {servicio.titulo} · {rango} · {etiqueta}")
+    if temporada is not None:
+        candidatos.append(
+            f"➕ {servicio.titulo} · T{int(temporada):02d} · {etiqueta}")
+    candidatos.append(f"➕ {servicio.titulo} · {etiqueta}")
+    return next((texto for texto in candidatos if len(texto) <= 64),
+                candidatos[-1][:64])
+
+
+def _datos_boton(titulo, release, grupo: bool = False, modo: str = "") -> str:
+    """`callback_data` del boton: 'r:123:hash', 'sg:123:hash:2' o 'sa:…'.
+
+    La letra distingue lo que se puede pedir: sin letra, **ese fichero** (lo
+    que anuncia el aviso de una serie); `g`, **la release entera** que lo
+    contiene (en una pelicula es lo que pide ya el boton del aviso, porque lo
+    anunciado es la pelicula); `a`, el **alta sin descargar** con la temporada
+    del aviso en seguimiento; y `t`, el alta de la **serie completa**. Las
+    cuatro caben en los 64 bytes de Telegram. `grupo` sigue valiendo para los
+    botones que ya estan mandados.
+    """
+    marca = modo or ("g" if grupo else "")
+    if titulo.es_serie:
+        temporada = _temporada_de_boton(titulo, release) or 0
+        return f"s{marca}:{titulo.id}:{release.hash}:{temporada}"
+    return f"r{marca}:{titulo.id}:{release.hash}"
+
+
+def _teclado(titulo, ficheros, total: int = 0) -> InlineKeyboardMarkup:
+    """Botones de un aviso: lo anunciado (con su ⋯), la ficha y la web.
+
+    Lleva un boton por fichero anunciado (si el lote trae tres episodios
+    nuevos, los tres, cada uno con su hash) y el de la ficha completa, que es
+    donde se eligen las releases enteras. En una serie el boton pide el
+    capitulo anunciado y el `⋯` de al lado abre el submenu de su release; en
+    una pelicula el `➕` ya pide la release entera —lo anunciado es la
+    pelicula, no un fichero suelto— y el `⋯` queda para dejarla en Radarr sin
+    bajar nada.
+    """
+    filas = []
+    servicio = _servicio(titulo)
+    if servicio.configurado:
+        anunciados: list = []  # [(fichero, release o None)]
+        if titulo.es_serie:
+            modo = ""
+            anunciados = [(fichero, None) for fichero in ficheros]
+        else:
+            # el `➕` de una pelicula encarga la release entera, asi que dos
+            # ficheros de la misma release serian dos botones para lo mismo: se
+            # queda uno. Los de releases distintas —dos ripeos anunciados a la
+            # vez— siguen cada uno con el suyo.
+            modo = "g"
+            vistas: set = set()
+            for fichero in ficheros:
+                release = _release_con(titulo, fichero.hash)
+                clave = release.hash if release is not None else fichero.hash
+                if clave in vistas:
+                    continue
+                vistas.add(clave)
+                anunciados.append((fichero, release))
+        for fichero, release in anunciados[:MAX_BOTONES_AVISO]:
+            filas.append([
+                InlineKeyboardButton(
+                    # la release sabe cuantos ficheros trae y el boton lo dice
+                    _texto_boton(titulo, release or fichero),
+                    callback_data=_datos_boton(titulo, fichero, modo=modo)),
+                InlineKeyboardButton("⋯", callback_data=f"d:{titulo.id}:{fichero.hash}"),
+            ])
+    if total == 1:
+        etiqueta = "📖 Ficha completa · 1 release"
+    elif total > 1:
+        etiqueta = f"📖 Ficha completa · {total} releases"
+    else:
+        etiqueta = "📖 Ficha completa"
+    filas.append([InlineKeyboardButton(etiqueta[:64],
+                                       callback_data=f"f:{titulo.id}")])
+    filas.append([InlineKeyboardButton("🔗 Ficha en Hispashare", url=titulo.enlace)])
+    return InlineKeyboardMarkup(filas)
+
+
+def _distintivo(release, hueco: int) -> str:
+    """El dato que separa dos botones con la misma cabecera, si cabe.
+
+    Dos temporadas de la misma calidad y el mismo ripper se llaman igual en la
+    ficha: el tamaño no dice cual es cual, pero el capitulo si. Se prueba el
+    tramo ("T02E01-E09"), luego la temporada y, si no cabe (o no hay
+    temporada), el tamaño.
+    """
+    candidatos: list[str] = []
+    rango = formato.episodios(release.capitulos) if release.capitulos else ""
+    if rango and "," not in rango:
+        candidatos.append(rango)
+    if release.temporada is not None:
+        candidatos.append(f"T{int(release.temporada):02d}")
+    candidatos.append(formato.tamano(release.tamano))
+    return next((texto for texto in candidatos if len(texto) <= hueco),
+                candidatos[-1][:max(hueco, 0)])
+
+
+def _teclado_ficha(titulo, releases, pagina: int, paginas: int,
+                   volver: bool = False) -> InlineKeyboardMarkup:
+    """Un boton por release de la pagina, la navegacion y el enlace a la web.
+
+    `releases` son releases agrupadas: cada boton encarga la release entera
+    (sus ocho capitulos, no uno). El boton se llama como la cabecera en
+    negrita de la release —calidad, codecs y ripper—, que es la que se acaba de
+    leer encima: no repite capitulos ni servicio, que ya estan en el texto. Si
+    dos releases de la pagina se llaman igual (dos temporadas de la misma
+    calidad, o una ficha vieja con cuatro "HDrip" del mismo ripper), el boton
+    añade lo que las separa —el tramo de capitulos o la temporada y, si no
+    cabe, el tamaño—: si no, se pide a ciegas y acaba bajando el fichero de
+    127 KB. Con `volver`, la ficha se abrio desde una lista y ofrece deshacer
+    el camino.
+    """
+    filas = []
+    servicio = _servicio(titulo)
+    if servicio.configurado:
+        textos = [f"➕ {formato.titular(release)}" for release in releases]
+        repetidos = {texto for texto in textos if textos.count(texto) > 1}
+        for release, texto in zip(releases, textos):
+            if texto in repetidos:
+                if 61 - len(texto) < 3:
+                    # la cabecera no deja ni para " · T02": se acorta a la
+                    # release sola, que es lo que de verdad la distingue
+                    texto = f"➕ {release.etiqueta}"
+                hueco = 61 - len(texto)          # 64 menos " · " y el texto
+                texto = f"{texto} · {_distintivo(release, max(hueco, 0))}"
+            filas.append([InlineKeyboardButton(
+                texto[:64],
+                callback_data=_datos_boton(titulo, release, grupo=True))])
+    if paginas > 1:
+        nav = []
+        if pagina > 0:
+            nav.append(InlineKeyboardButton(
+                "‹ Anterior", callback_data=f"f:{titulo.id}:{pagina - 1}"))
+        nav.append(InlineKeyboardButton(
+            f"{pagina + 1}/{paginas}", callback_data=f"f:{titulo.id}:{pagina}"))
+        if pagina < paginas - 1:
+            nav.append(InlineKeyboardButton(
+                "Siguiente ›", callback_data=f"f:{titulo.id}:{pagina + 1}"))
+        filas.append(nav)
+    if volver:
+        filas.append([InlineKeyboardButton("‹ Volver a la lista", callback_data="v")])
+    filas.append([InlineKeyboardButton("🔗 Ficha en Hispashare", url=titulo.enlace)])
+    return InlineKeyboardMarkup(filas)
+
+
+def _release_con(titulo, hash_fichero: str):
+    """La release de la ficha que contiene ese fichero (o None).
+
+    El `⋯` se pulsa desde un aviso (que anuncia un fichero suelto) y desde la
+    ficha (que ya pide la release entera): buscando por el hash del fichero
+    valen las dos, y luego todo el submenu razona sobre la release. El hash de
+    una release es el de su primer fichero (`Release.hash`), asi que tambien
+    vale el que llevan los botones de la ficha.
+    """
+    for release in _releases_de_la_ficha(titulo):
+        if release.hash == hash_fichero:
+            return release
+        if any(fichero.hash == hash_fichero for fichero in release.ficheros):
+            return release
+    return None
+
+
+def _capitulos_de(release) -> list:
+    """Los ficheros de una release en orden de capitulo, no de publicacion."""
+    return sorted(release.ficheros,
+                  key=lambda fichero: (int(fichero.temporada or 0),
+                                       (fichero.episodios or (0,))[0],
+                                       fichero.hash))
+
+
+def _ultimos(ficheros, cuantos: int = ULTIMOS) -> list:
+    """Los `cuantos` capitulos mas recientes, uno por capitulo.
+
+    Va en el orden de la ficha (temporada y capitulo mas altos primero) y no
+    repite capitulo: si la release trae el REPACK y el original del mismo
+    episodio, se queda el que va delante, que es el que conviene encargar.
+    """
+    elegidos: list = []
+    vistos: set[tuple[int, int]] = set()
+    for fichero in novedades.orden_ficha(ficheros):
+        clave = (int(fichero.temporada or 0), max(fichero.episodios or (0,)))
+        if clave in vistos:
+            continue
+        vistos.add(clave)
+        elegidos.append(fichero)
+        if len(elegidos) >= cuantos:
+            break
+    return elegidos
+
+
+def _nombre_con_anyo(titulo) -> str:
+    """'South Park (1997)': la ficha en una linea, para cabeceras cortas."""
+    nombre = formato.esc(titulo.nombre_base)
+    return f"{nombre} ({titulo.anyo})" if titulo.anyo else nombre
+
+
+def _texto_detalle(titulo, release) -> str:
+    """La ficha y la release elegida, para escoger que se hace con ella."""
+    texto = (f"<b>{_nombre_con_anyo(titulo)}</b>\n\n"
+             f"{formato.linea_release(release)}\n\n")
+    if titulo.es_serie and len(release.ficheros) > 1:
+        return texto + ("<i>Encárgala entera, quédate con unos capítulos o "
+                        "déjala en Sonarr sin bajar nada.</i>")
+    return texto + ("<i>Encárgala ahora o déjala en el *arr sin bajar "
+                    "nada.</i>")
+
+
+def _teclado_detalle(titulo, release, pagina: int) -> InlineKeyboardMarkup:
+    """El submenu de una release: entera, ultimos, uno concreto o solo alta.
+
+    La captura entera y el alta de la serie completa preguntan antes cuando
+    son grandes (`q:` y `qt:`): un boton no deberia poner trescientos
+    capitulos en cola sin decir cuanto va a caer. Si la ficha no dice
+    temporada (un documental de una entrega, una pelicula), los dos altas
+    serian lo mismo y sale una sola.
+    """
+    filas = []
+    total = len(release.ficheros)
+    servicio = _servicio(titulo)
+    if servicio.configurado:
+        if not titulo.es_serie:
+            etiqueta = "🎯 Capturar la película"
+        elif total > 1:
+            etiqueta = f"🎯 Capturar la release ({total} ficheros)"
+        else:
+            etiqueta = "🎯 Capturar la release (1 fichero)"
+        if total > AVISO_FICHEROS or int(release.tamano or 0) > AVISO_GB * GB:
+            filas.append([InlineKeyboardButton(
+                etiqueta[:64],
+                callback_data=f"q:{titulo.id}:{release.hash}:{pagina}")])
+        else:
+            filas.append([InlineKeyboardButton(
+                etiqueta[:64],
+                callback_data=_datos_boton(titulo, release, modo="g"))])
+        if titulo.es_serie and total > 1:
+            filas.append([
+                InlineKeyboardButton(
+                    f"🆕 Últimos {min(ULTIMOS, total)} capítulos"[:64],
+                    callback_data=_datos_boton(titulo, release, modo="u")),
+                InlineKeyboardButton(
+                    "📺 Elegir capítulo",
+                    callback_data=f"p:{titulo.id}:{release.hash}:{pagina}:0"),
+            ])
+        temporada = _temporada_de_boton(titulo, release)
+        if titulo.es_serie and temporada is not None:
+            filas.append([InlineKeyboardButton(
+                f"➕ Añadir a {servicio.titulo} · T{int(temporada):02d} "
+                "en seguimiento"[:64],
+                callback_data=_datos_boton(titulo, release, modo="a"))])
+            completa = f"➕ Añadir a {servicio.titulo} · serie completa"
+            if len(titulo.temporadas) > AVISO_TEMPORADAS:
+                filas.append([InlineKeyboardButton(
+                    completa[:64],
+                    callback_data=f"qt:{titulo.id}:{release.hash}:{pagina}")])
+            else:
+                filas.append([InlineKeyboardButton(
+                    completa[:64],
+                    callback_data=_datos_boton(titulo, release, modo="t"))])
+        else:
+            filas.append([InlineKeyboardButton(
+                f"➕ Añadir a {servicio.titulo} · en seguimiento"[:64],
+                callback_data=_datos_boton(titulo, release, modo="t"))])
+    filas.append([InlineKeyboardButton("‹ Volver a la ficha",
+                                       callback_data=f"f:{titulo.id}:{pagina}")])
+    filas.append([InlineKeyboardButton("🔗 Ficha en Hispashare", url=titulo.enlace)])
+    return InlineKeyboardMarkup(filas)
+
+
+def _texto_capitulos(titulo, release, pagina: int, paginas: int) -> str:
+    """La ficha y el bloque, con la rejilla de capitulos debajo."""
+    texto = (f"<b>{_nombre_con_anyo(titulo)}</b>\n\n"
+             f"<i>{formato.esc(formato.titular(release))}</i>\n\n"
+             "Elige el capítulo: se encarga ese fichero solo.")
+    if paginas > 1:
+        texto += f" ({pagina + 1}/{paginas})"
+    return texto
+
+
+def _teclado_capitulos(titulo, release, pagina_ficha: int,
+                       pagina: int) -> InlineKeyboardMarkup:
+    """Rejilla de capitulos (dos por fila, doce por pagina) y su navegacion.
+
+    Un boton por fichero, con el capitulo y su tamaño: pedir uno solo es la
+    forma de no bajarse ocho capitulos para ver el primero. Con cientos de
+    ficheros (una ficha real llega a 700) hay que paginar: Telegram corta en
+    100 botones y la lista deja de leerse mucho antes.
+    """
+    ficheros = _capitulos_de(release)
+    paginas = max(1, -(-len(ficheros) // CAPITULOS_PAGINA))
+    pagina = max(0, min(pagina, paginas - 1))
+    desde = pagina * CAPITULOS_PAGINA
+    botones = []
+    for fichero in ficheros[desde:desde + CAPITULOS_PAGINA]:
+        texto = (formato.episodios(fichero.capitulos)
+                 if fichero.capitulos else "Fichero")
+        if fichero.tamano:
+            texto += f" · {formato.tamano(fichero.tamano)}"
+        botones.append(InlineKeyboardButton(
+            texto[:64], callback_data=_datos_boton(titulo, fichero)))
+    filas = [botones[inicio:inicio + 2]
+             for inicio in range(0, len(botones), 2)]
+    if paginas > 1:
+        filas.append([
+            InlineKeyboardButton(
+                "‹", callback_data=f"p:{titulo.id}:{release.hash}:"
+                                   f"{pagina_ficha}:{max(0, pagina - 1)}"),
+            InlineKeyboardButton(
+                f"{pagina + 1}/{paginas}",
+                callback_data=f"p:{titulo.id}:{release.hash}:"
+                              f"{pagina_ficha}:{pagina}"),
+            InlineKeyboardButton(
+                "›", callback_data=f"p:{titulo.id}:{release.hash}:"
+                                   f"{pagina_ficha}:{min(paginas - 1, pagina + 1)}"),
+        ])
+    filas.append([InlineKeyboardButton(
+        "‹ Volver",
+        callback_data=f"d:{titulo.id}:{release.hash}:{pagina_ficha}")])
+    return InlineKeyboardMarkup(filas)
+
+
+def _texto_confirmar(titulo, release, serie_completa: bool) -> str:
+    """La pregunta de antes de encargar mucho o de seguir una serie entera."""
+    if serie_completa:
+        cuantas = len(titulo.temporadas)
+        texto = (f"<b>¿Poner las {cuantas} temporadas de "
+                 f"{_nombre_con_anyo(titulo)} en seguimiento?</b>\n\n")
+        texto += ("Se marcan todas las temporadas y sus capítulos. No se "
+                  "descarga nada ahora: irá entrando lo que se anuncie.\n\n")
+    else:
+        texto = (f"<b>¿Encargar los {len(release.ficheros)} ficheros de esta "
+                 "release?</b>\n\n")
+        texto += ("Van todos de golpe a la cola del cliente: si la conexión es "
+                  "justa, la cola se atasca.\n\n")
+    return texto + f"<i>{formato.linea_release(release)}</i>"
+
+
+def _teclado_confirmar(titulo, release, pagina: int,
+                       serie_completa: bool) -> InlineKeyboardMarkup:
+    """Sí (repetido tal cual) o no (vuelta al submenu, sin cambiar nada)."""
+    if serie_completa:
+        si = InlineKeyboardButton(
+            "👁️ Sí, la serie completa",
+            callback_data=_datos_boton(titulo, release, modo="t"))
+    else:
+        si = InlineKeyboardButton(
+            "🎯 Sí, encargarlos todos",
+            callback_data=_datos_boton(titulo, release, modo="g"))
+    no = InlineKeyboardButton(
+        "‹ No", callback_data=f"d:{titulo.id}:{release.hash}:{pagina}")
+    return InlineKeyboardMarkup([[si], [no]])
+
+
+def _teclado_lista(titulos, maximo: int = 8) -> InlineKeyboardMarkup | None:
+    """Un boton por ficha de /novedades o /buscar: abre su ficha en el bot."""
+    filas = []
+    for numero, titulo in enumerate(titulos[:maximo], 1):
+        nombre = titulo.nombre_base
+        if titulo.anyo:
+            nombre += f" ({titulo.anyo})"
+        filas.append([InlineKeyboardButton(
+            f"{numero} · {nombre}"[:64], callback_data=f"f:{titulo.id}")])
+    return InlineKeyboardMarkup(filas) if filas else None
+
+
+async def _mandar(app, chat_id: int, titulo, texto: str, teclado) -> None:
+    """Manda la ficha como foto; si la portada falla, cae a mensaje de texto."""
+    if titulo.cover:
+        try:
+            await app.bot.send_photo(chat_id=chat_id, photo=titulo.cover,
+                                     caption=texto, parse_mode=ParseMode.HTML,
+                                     reply_markup=teclado)
+            return
+        except BadRequest as error:
+            LOG.debug("Telegram no pudo bajar la portada de %s: %s",
+                      titulo.id, error)
+
+        datos = await asyncio.to_thread(hispashare.portada, titulo.cover)
+        if datos:
+            flujo = io.BytesIO(datos)
+            flujo.name = "cover.jpg"
+            await app.bot.send_photo(chat_id=chat_id, photo=flujo, caption=texto,
+                                     parse_mode=ParseMode.HTML, reply_markup=teclado)
+            return
+
+    await app.bot.send_message(chat_id=chat_id, text=texto,
+                               parse_mode=ParseMode.HTML, reply_markup=teclado,
+                               disable_web_page_preview=True)
+
+
+async def _enviar_lote(app, lote: dict) -> int:
+    """Manda un aviso a cada chat suscrito, aplicando sus filtros."""
+    titulo = lote["titulo"]
+    cabecera = formato.etiqueta(lote["etiqueta"], lote["detalle"])
+    # lo que abrirá el boton "Ficha completa": las releases de la ficha tal
+    # cual, sin los filtros de cada chat (los filtros deciden si hay aviso, no
+    # qué se puede elegir dentro de la ficha), ya agrupadas por bloque
+    todas = _releases_de_la_ficha(titulo)
+    _recordar(titulo, cabecera)
+    enviados = 0
+    for chat in almacen.activos():
+        # el texto cuenta la novedad del lote; el aviso se manda al chat solo
+        # si algo de la ficha encaja con sus filtros
+        anunciadas = novedades.filtrar(titulo, lote["ficheros"], chat)
+        ficheros = novedades.filtrar(titulo, titulo.ficheros, chat)
+        if not ficheros:
+            continue
+        aceptadas = {fichero.hash for fichero in ficheros}
+        destacada = next((fichero for fichero in anunciadas
+                          if fichero.hash in aceptadas), None)
+        if destacada is None:
+            # la novedad no encaja en los filtros del chat: se enseña la mejor
+            # release que sí encaje, como se hacia antes de separar las dos
+            destacada = ficheros[0]
+        # un boton por episodio anunciado que pase los filtros: si el lote trae
+        # T03E01..E03, se pueden pedir los tres (cada uno con su hash)
+        botones = ([fichero for fichero in anunciadas
+                    if fichero.hash in aceptadas] or [destacada])
+        texto, _ = formato.ficha(titulo, [destacada], cabecera, total=len(todas))
+        teclado = _teclado(titulo, botones, len(todas))
+        try:
+            await _mandar(app, int(chat["chat_id"]), titulo, texto, teclado)
+        except Forbidden:
+            almacen.guardar(chat["chat_id"], activo=0)
+            LOG.warning("el chat %s ha bloqueado el bot: avisos desactivados",
+                        chat["chat_id"])
+            continue
+        except TelegramError as error:
+            LOG.warning("no pude avisar al chat %s: %s", chat["chat_id"], error)
+            continue
+        enviados += 1
+        await asyncio.sleep(ESPERA_ENVIO)
+    return enviados
+
+
+async def _pasada(app=None, avisar: bool = True) -> dict:
+    """Detecta novedades y, si hay app de Telegram, las manda."""
+    lotes, resumen = await asyncio.to_thread(detectar)
+    enviados = 0
+    if avisar and app is not None:
+        for lote in lotes:
+            enviados += await _enviar_lote(app, lote)
+    resumen["enviados"] = enviados
+    return resumen
+
+
+async def _sonda(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Trabajo periodico: una pasada y a callar."""
+    try:
+        resumen = await _pasada(context.application)
+        if resumen["lotes"] or resumen["semilla"]:
+            LOG.info("pasada: %s ficha(s), %s fichero(s) nuevo(s), %s aviso(s)",
+                     resumen["titulos"], resumen["ficheros"], resumen["lotes"])
+    except hispashare.SinCuota as error:
+        LOG.warning("pasada aplazada: %s", error)
+    except hispashare.ErrorHispashare as error:
+        LOG.error("la API de Hispashare fallo: %s", error)
+    except Exception:                               # noqa: BLE001
+        LOG.exception("la pasada fallo de forma inesperada")
+
+
+# --- comandos ---------------------------------------------------------------
+def _nombre_chat(update: Update) -> str:
+    chat = update.effective_chat
+    if chat is None:
+        return ""
+    if getattr(chat, "title", None):
+        return chat.title
+    usuario = update.effective_user
+    return (usuario.full_name if usuario else "") or (chat.username or "")
+
+
+async def _responder(update: Update, texto: str, teclado=None) -> None:
+    """Manda texto troceado (4096) y deja el teclado en el ultimo trozo."""
+    mensaje = update.effective_message
+    if mensaje is None:
+        return
+    trozos = formato.trocear(texto)
+    for indice, trozo in enumerate(trozos):
+        await mensaje.reply_text(
+            trozo, parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+            reply_markup=teclado if indice == len(trozos) - 1 else None)
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat is not None:
+        almacen.asegurar(update.effective_chat.id, _nombre_chat(update))
+    await _responder(update, formato.ayuda())
+
+
+async def cmd_novedades(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    limite = 10
+    if context.args:
+        try:
+            limite = max(1, min(30, int(context.args[0])))
+        except ValueError:
+            pass
+    aviso = await update.effective_message.reply_text("🔎 Preguntando a la API…")
+    try:
+        titulos = await asyncio.to_thread(hispashare.recientes, 1)
+    except hispashare.ErrorHispashare as error:
+        await aviso.edit_text(f"⚠️ {error}")
+        return
+    if not titulos:
+        await aviso.edit_text("La API no ha devuelto ninguna ficha.")
+        return
+    elegidos = titulos[:limite]
+    for titulo in elegidos:
+        _recordar(titulo)               # abrir su ficha no gastara cupo
+    cabecera = f"🆕 <b>Últimas {min(limite, len(titulos))} novedades</b>"
+    texto = formato.resumen(elegidos, cabecera)
+    trozos = formato.trocear(texto)
+    await aviso.edit_text(trozos[0], parse_mode=ParseMode.HTML,
+                          disable_web_page_preview=True,
+                          reply_markup=_teclado_lista(elegidos))
+    _recordar_lista(update.effective_chat.id, aviso.message_id, elegidos, cabecera)
+    for resto in trozos[1:]:
+        await _responder(update, resto)
+
+
+async def cmd_buscar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    consulta = " ".join(context.args or []).strip()
+    if not consulta:
+        await update.effective_message.reply_text(
+            "Uso: <code>/buscar el nombre</code>", parse_mode=ParseMode.HTML)
+        return
+    aviso = await update.effective_message.reply_text("🔎 Buscando…")
+    try:
+        titulos = await asyncio.to_thread(hispashare.buscar, consulta)
+    except hispashare.ErrorHispashare as error:
+        await aviso.edit_text(f"⚠️ {error}")
+        return
+    if not titulos:
+        await aviso.edit_text(f"Sin resultados para «{formato.esc(consulta)}».",
+                              parse_mode=ParseMode.HTML)
+        return
+    elegidos = titulos[:10]
+    for titulo in elegidos:
+        _recordar(titulo)
+    cabecera = f"🔎 <b>Resultados para «{formato.esc(consulta)}»</b>"
+    texto = formato.resumen(elegidos, cabecera)
+    trozos = formato.trocear(texto)
+    await aviso.edit_text(trozos[0], parse_mode=ParseMode.HTML,
+                          disable_web_page_preview=True,
+                          reply_markup=_teclado_lista(elegidos))
+    _recordar_lista(update.effective_chat.id, aviso.message_id, elegidos, cabecera)
+    for resto in trozos[1:]:
+        await _responder(update, resto)
+
+
+def _texto_filtros(chat: dict) -> str:
+    tipos = novedades.tipos_del_chat(chat)
+    nombres = [formato.NOMBRES_TIPO.get(tipo, tipo) for tipo in sorted(tipos)]
+    maximo = float(chat.get("max_gb") or 0)
+    return "\n".join([
+        "<b>Filtros de este chat</b>",
+        f"Tipos: {', '.join(nombres) or '—'}",
+        f"Resolución mínima: {chat.get('resolucion_min') or 'cualquiera'}",
+        f"Tamaño máximo: {f'{maximo:g} GB' if maximo else 'sin límite'}",
+        f"Audio en español: {'sí' if int(chat.get('audio_es') or 0) else 'da igual'}",
+        "",
+        "Cambiar: <code>/filtrar tipo pelis,series</code> · "
+        "<code>/filtrar min 1080p</code> · <code>/filtrar max 8</code> · "
+        "<code>/filtrar audio es</code> · <code>/filtrar off</code>",
+    ])
+
+
+async def cmd_filtrar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    chat = almacen.asegurar(chat_id, _nombre_chat(update))
+    argumentos = [argumento.strip().lower() for argumento in context.args or []]
+    if not argumentos or argumentos[0] in ("ver", "estado"):
+        await _responder(update, _texto_filtros(chat))
+        return
+
+    campo = argumentos[0]
+    valores = [valor for valor in argumentos[1:] if valor]
+
+    if campo in ("off", "reset", "nada"):
+        chat = almacen.guardar(chat_id, tipos=almacen.TIPOS_POR_DEFECTO,
+                               resolucion_min="", max_gb=0, audio_es=0)
+        await _responder(update, "🧹 Filtros borrados.\n\n" + _texto_filtros(chat))
+        return
+
+    if campo in ("tipo", "tipos"):
+        elegidos = []
+        for valor in " ".join(valores).replace(";", ",").split(","):
+            tipo = novedades.TIPOS.get(valor.strip())
+            if tipo and tipo not in elegidos:
+                elegidos.append(tipo)
+        if not elegidos:
+            await _responder(update, "No reconozco esos tipos. Prueba con "
+                             "<code>/filtrar tipo pelis,series,docus</code>")
+            return
+        chat = almacen.guardar(chat_id, tipos=",".join(elegidos))
+        await _responder(update, "✅ Tipos actualizados.\n\n" + _texto_filtros(chat))
+        return
+
+    if campo in ("min", "minimo", "resolucion"):
+        valor = (valores[0] if valores else "").replace("p", "").replace("i", "")
+        if valor in ("off", "0", "cualquiera", "cualquier"):
+            chat = almacen.guardar(chat_id, resolucion_min="")
+        elif valor.isdigit() and f"{valor}p" in hispashare.ALTURAS:
+            chat = almacen.guardar(chat_id, resolucion_min=f"{valor}p")
+        elif "4k" in " ".join(valores):
+            chat = almacen.guardar(chat_id, resolucion_min="2160p")
+        else:
+            await _responder(update, "Uso: <code>/filtrar min 1080p</code> "
+                             "(2160p, 1080p, 720p, 480p u <code>off</code>)")
+            return
+        await _responder(update, "✅ Resolución actualizada.\n\n" + _texto_filtros(chat))
+        return
+
+    if campo in ("max", "maximo", "tamano", "tamaño"):
+        texto = (valores[0] if valores else "").replace(",", ".").replace("gb", "")
+        if texto in ("off", "0", "sin", "ninguno"):
+            chat = almacen.guardar(chat_id, max_gb=0)
+        else:
+            try:
+                maximo = float(texto)
+            except ValueError:
+                await _responder(update, "Uso: <code>/filtrar max 8</code> "
+                                 "(GB por fichero, u <code>off</code>)")
+                return
+            if maximo <= 0:
+                await _responder(update, "Ese tamaño no tiene sentido.")
+                return
+            chat = almacen.guardar(chat_id, max_gb=maximo)
+        await _responder(update, "✅ Tamaño actualizado.\n\n" + _texto_filtros(chat))
+        return
+
+    if campo in ("audio", "idioma", "castellano"):
+        valor = valores[0] if valores else "es"
+        activo = 1 if valor in ("es", "esp", "si", "sí", "on", "castellano",
+                                "latino", "1") else 0
+        chat = almacen.guardar(chat_id, audio_es=activo)
+        await _responder(update, "✅ Audio actualizado.\n\n" + _texto_filtros(chat))
+        return
+
+    await _responder(update, "No reconozco ese filtro. Mira <code>/ayuda</code>.")
+
+
+async def cmd_suscribir(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    almacen.asegurar(update.effective_chat.id, _nombre_chat(update))
+    chat = almacen.guardar(update.effective_chat.id, activo=1)
+    await _responder(update, "🔔 <b>Avisos activados</b> en este chat.\n\n"
+                     + _texto_filtros(chat))
+
+
+async def cmd_baja(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    almacen.guardar(update.effective_chat.id, activo=0)
+    await _responder(update, "🔕 Avisos desactivados. Con /suscribir vuelven.")
+
+
+async def cmd_estado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    aviso = await update.effective_message.reply_text("⚙️ Mirando…")
+    cuentas = almacen.contar()
+    chats, activos = almacen.total_chats()
+    marcador = almacen.marcador()
+    ultima = almacen.leer_estado("ultima_pasada")
+    servicios = await asyncio.to_thread(arr.resumen)
+    lineas = [
+        f"<b>⚙️ Estado del bot v{VERSION}</b>",
+        f"API Hispashare: {formato.esc(hispashare.cupo())}",
+        f"Marcador: {formato.fecha_hora(marcador)} · última pasada: "
+        f"{formato.fecha_hora(ultima)}",
+        f"Base de datos: {cuentas.get('titulos', 0)} fichas · "
+        f"{cuentas.get('ficheros', 0)} ficheros",
+        f"Chats con avisos: {activos} de {chats}",
+        f"Sondeo: cada {POLL_MINUTOS} min · {PAGINAS} página(s) · "
+        f"semilla {SEMILLA}",
+        "",
+        "<b>Radarr / Sonarr</b>",
+        *servicios,
+    ]
+    if not arr.RADARR.configurado or not arr.SONARR.configurado:
+        lineas.append("")
+        lineas.append("<i>Sin URL y API key en .env, los botones de ese *arr no "
+                      "aparecen en los avisos.</i>")
+    await aviso.edit_text("\n".join(lineas)[:formato.LIMITE_TEXTO],
+                          parse_mode=ParseMode.HTML,
+                          disable_web_page_preview=True)
+
+
+async def cmd_sondear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    aviso = await update.effective_message.reply_text("🛰️ Mirando novedades…")
+    try:
+        resumen = await _pasada(context.application)
+    except hispashare.SinCuota as error:
+        await aviso.edit_text(f"⏳ {error}")
+        return
+    except hispashare.ErrorHispashare as error:
+        await aviso.edit_text(f"⚠️ {error}")
+        return
+    if resumen["semilla"]:
+        nota = (f"He sembrado la base con {resumen['titulos']} ficha(s); a partir "
+                f"de ahora solo llegan las novedades.")
+    elif resumen["lotes"]:
+        nota = (f"{resumen['lotes']} aviso(s) nuevos enviados a "
+                f"{resumen['enviados']} chat(s).")
+    else:
+        nota = "No había nada nuevo desde la última pasada."
+    await aviso.edit_text(f"🛰️ {nota}\n\n<i>{resumen['ficheros']} fichero(s) "
+                          f"nuevo(s) en {resumen['titulos']} ficha(s).</i>",
+                          parse_mode=ParseMode.HTML)
+
+
+# --- botones: añadir a Radarr / Sonarr y abrir la ficha ----------------------
+def _leer_anadir(datos: str) -> tuple[str, int, str, int, str]:
+    """'r:123:hash' / 'sg:123:hash:2' / 'sa:…' -> (…, modo).
+
+    El modo dice que se pide: "" ese fichero (lo anunciado), "g" la release
+    entera, "a" el alta con la temporada del aviso en seguimiento, "t" el alta
+    de la serie completa y "u" los ultimos capitulos. Los botones que ya estan
+    mandados siguen valiendo: `r:`/`s:` y `rg:`/`sg:` se leen igual que antes.
+    """
+    encontrado = re.fullmatch(
+        r"(r|s)([gaut]?):(\d+):([0-9a-fA-F]{32})(?::(\d+))?",
+        (datos or "").strip())
+    if encontrado is None:
+        raise ValueError(f"callback desconocido: {datos!r}")
+    accion, modo, title_id, hash_fichero, temporada = encontrado.groups()
+    return (accion, int(title_id), hash_fichero.lower(), int(temporada or 0),
+            modo)
+
+
+def _leer_ficha(datos: str) -> tuple[int, int]:
+    """'f:123' / 'f:123:2' -> (title_id, pagina)."""
+    partes = (datos or "").split(":")
+    if len(partes) not in (2, 3) or partes[0] != "f":
+        raise ValueError(f"callback desconocido: {datos!r}")
+    pagina = int(partes[2]) if len(partes) == 3 and partes[2] else 0
+    return int(partes[1]), max(0, pagina)
+
+
+def _leer_detalle(datos: str) -> tuple[int, str, int]:
+    """'d:123:hash' / 'd:123:hash:2' -> (title_id, hash, pagina de la ficha).
+
+    La pagina es la de la ficha desde la que se abrio el submenu, para volver
+    justo donde se estaba (el `⋯` del aviso no la trae y es la primera).
+    """
+    partes = (datos or "").split(":")
+    if len(partes) not in (3, 4) or partes[0] != "d":
+        raise ValueError(f"callback desconocido: {datos!r}")
+    pagina = int(partes[3]) if len(partes) == 4 and partes[3] else 0
+    return int(partes[1]), partes[2].lower(), max(0, pagina)
+
+
+def _leer_capitulos(datos: str) -> tuple[int, str, int, int]:
+    """'p:123:hash:0:2' -> (title_id, hash, pagina de la ficha, pagina)."""
+    partes = (datos or "").split(":")
+    if len(partes) != 5 or partes[0] != "p":
+        raise ValueError(f"callback desconocido: {datos!r}")
+    return (int(partes[1]), partes[2].lower(), max(0, int(partes[3] or 0)),
+            max(0, int(partes[4] or 0)))
+
+
+def _leer_confirmar(datos: str) -> tuple[str, int, str, int]:
+    """'q:123:hash:2' / 'qt:123:hash:2' -> (tipo, title_id, hash, pagina)."""
+    partes = (datos or "").split(":")
+    if len(partes) not in (3, 4) or partes[0] not in ("q", "qt"):
+        raise ValueError(f"callback desconocido: {datos!r}")
+    pagina = int(partes[3]) if len(partes) == 4 and partes[3] else 0
+    return partes[0], int(partes[1]), partes[2].lower(), max(0, pagina)
+
+
+def _limite_de(mensaje) -> int:
+    """Una foto recorta el pie en 1024; un mensaje de texto llega a 4096."""
+    return (formato.LIMITE_PIE if getattr(mensaje, "photo", None)
+            else formato.LIMITE_TEXTO)
+
+
+async def _editar(consulta, texto: str, teclado=None) -> None:
+    """Reescribe el mensaje del boton en su sitio, sin mandar nada nuevo.
+
+    Es la clave para no perder el punto de lectura: abrir la ficha o cambiar de
+    pagina no mueve la conversacion, asi que se puede seguir bajando por los
+    avisos pendientes (y volviendo a subir) sin buscar donde se estaba.
+    """
+    try:
+        if getattr(consulta.message, "photo", None):
+            await consulta.edit_message_caption(caption=texto,
+                                                parse_mode=ParseMode.HTML,
+                                                reply_markup=teclado)
+        else:
+            await consulta.edit_message_text(text=texto,
+                                             parse_mode=ParseMode.HTML,
+                                             reply_markup=teclado,
+                                             disable_web_page_preview=True)
+    except BadRequest as error:
+        if "not modified" not in str(error).lower():
+            raise
+
+
+async def _ficha_de(title_id: int):
+    """La ficha que abren los botones: de memoria o, si no, de la API.
+
+    Devuelve (titulo, error). Con la ficha en memoria no se gasta cupo; el
+    camino de la API es el de los botones viejos (o el de despues de un
+    reinicio) y su resultado se cachea unos minutos.
+    """
+    titulo = _FICHAS.get(title_id)
+    if titulo is not None:
+        return titulo, ""
+    guardada = almacen.ficha(title_id) or {}
+    try:
+        titulo = await asyncio.to_thread(
+            hispashare.por_id, title_id, guardada.get("nombre") or "",
+            guardada.get("imdb_id") or "")
+    except hispashare.SinCuota as error:
+        return None, f"⏳ {error}"
+    except hispashare.ErrorHispashare as error:
+        return None, f"⚠️ {error}"
+    if titulo is None:
+        return None, "La API ya no encuentra esa ficha; prueba /buscar."
+    _recordar(titulo)
+    return titulo, ""
+
+
+async def cb_ficha(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Abre (o pasa de pagina) la ficha completa reescribiendo el mensaje."""
+    consulta = update.callback_query
+    if consulta is None:
+        return
+    try:
+        title_id, pagina = _leer_ficha(consulta.data)
+    except ValueError:
+        await consulta.answer("Ese botón ya no vale; pide /novedades otra vez.",
+                              show_alert=True)
+        return
+    titulo, error = await _ficha_de(title_id)
+    if titulo is None:
+        await consulta.answer(error or "No encuentro esa ficha.", show_alert=True)
+        return
+    releases = _releases_de_la_ficha(titulo)
+    paginas = formato.ficha_completa(
+        titulo, releases, _CABECERAS.get(title_id, ""),
+        limite=_limite_de(getattr(consulta, "message", None)))
+    pagina = max(0, min(pagina, len(paginas) - 1))
+    texto, en_pagina = paginas[pagina]
+    await consulta.answer()
+    await _editar(consulta, texto,
+                  _teclado_ficha(titulo, en_pagina, pagina, len(paginas),
+                                 volver=_clave_mensaje(consulta) in _LISTAS))
+
+
+async def cb_lista(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Vuelve a la lista de /novedades o /buscar desde la ficha de un resultado.
+
+    La lista se guardo al mandarla, asi que se repinta donde estaba: sin pedir
+    nada a la API y sin mandar el mensaje al final de la conversacion.
+    """
+    consulta = update.callback_query
+    if consulta is None:
+        return
+    guardada = _LISTAS.get(_clave_mensaje(consulta))
+    if guardada is None:
+        await consulta.answer("Esa lista ya no está en memoria; pide /novedades.",
+                              show_alert=True)
+        return
+    titulos, cabecera = guardada
+    trozos = formato.trocear(formato.resumen(titulos, cabecera))
+    texto = trozos[0]
+    if len(trozos) > 1:
+        texto += f"\n\n<i>… ({len(trozos) - 1} mensaje(s) más abajo)</i>"
+    await consulta.answer()
+    await _editar(consulta, texto, _teclado_lista(titulos))
+
+
+async def cb_detalle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """El submenu de una release: entera, ultimos, uno concreto o solo el alta.
+
+    Se abre con el `⋯` del aviso y con el de la ficha, y reescribe el mismo
+    mensaje: elegir no manda nada nuevo ni pierde el punto de lectura.
+    """
+    consulta = update.callback_query
+    if consulta is None:
+        return
+    try:
+        title_id, hash_fichero, pagina = _leer_detalle(consulta.data)
+    except ValueError:
+        await consulta.answer("Ese botón ya no vale; pide /novedades otra vez.",
+                              show_alert=True)
+        return
+    titulo, error = await _ficha_de(title_id)
+    if titulo is None:
+        await consulta.answer(error or "No encuentro esa ficha.", show_alert=True)
+        return
+    release = _release_con(titulo, hash_fichero)
+    if release is None:
+        await consulta.answer("Esa release ya no está en la ficha.",
+                              show_alert=True)
+        return
+    await consulta.answer()
+    await _editar(consulta, _texto_detalle(titulo, release),
+                  _teclado_detalle(titulo, release, pagina))
+
+
+async def cb_capitulos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """La rejilla de capitulos de una release, para encargar uno solo."""
+    consulta = update.callback_query
+    if consulta is None:
+        return
+    try:
+        title_id, hash_fichero, pagina_ficha, pagina = _leer_capitulos(
+            consulta.data)
+    except ValueError:
+        await consulta.answer("Ese botón ya no vale; pide /novedades otra vez.",
+                              show_alert=True)
+        return
+    titulo, error = await _ficha_de(title_id)
+    if titulo is None:
+        await consulta.answer(error or "No encuentro esa ficha.", show_alert=True)
+        return
+    release = _release_con(titulo, hash_fichero)
+    if release is None:
+        await consulta.answer("Esa release ya no está en la ficha.",
+                              show_alert=True)
+        return
+    paginas = max(1, -(-len(release.ficheros) // CAPITULOS_PAGINA))
+    pagina = max(0, min(pagina, paginas - 1))
+    await consulta.answer()
+    await _editar(consulta, _texto_capitulos(titulo, release, pagina, paginas),
+                  _teclado_capitulos(titulo, release, pagina_ficha, pagina))
+
+
+async def cb_confirmar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Pregunta antes de encargar muchos ficheros o de seguir la serie entera."""
+    consulta = update.callback_query
+    if consulta is None:
+        return
+    try:
+        tipo, title_id, hash_fichero, pagina = _leer_confirmar(consulta.data)
+    except ValueError:
+        await consulta.answer("Ese botón ya no vale; pide /novedades otra vez.",
+                              show_alert=True)
+        return
+    titulo, error = await _ficha_de(title_id)
+    if titulo is None:
+        await consulta.answer(error or "No encuentro esa ficha.", show_alert=True)
+        return
+    release = _release_con(titulo, hash_fichero)
+    if release is None:
+        await consulta.answer("Esa release ya no está en la ficha.",
+                              show_alert=True)
+        return
+    completa = tipo == "qt"             # serie entera, no la release
+    await consulta.answer()
+    await _editar(consulta, _texto_confirmar(titulo, release, completa),
+                  _teclado_confirmar(titulo, release, pagina, completa))
+
+
+async def cb_anadir(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Encarga lo pedido: un fichero, la release, los ultimos o solo el alta."""
+    consulta = update.callback_query
+    if consulta is None:
+        return
+    try:
+        accion, title_id, hash_fichero, temporada, modo = _leer_anadir(
+            consulta.data)
+    except ValueError:
+        await consulta.answer("Ese botón ya no vale; pide /novedades otra vez.",
+                              show_alert=True)
+        return
+
+    # la ficha puede venir de la base (aviso) o de la memoria (ficha abierta
+    # desde /novedades o /buscar, que no pasa por la base)
+    guardada = almacen.ficha(title_id) or {}
+    recordada = _FICHAS.get(title_id)
+    imdb_id = str(guardada.get("imdb_id")
+                  or getattr(recordada, "imdb_id", "") or "")
+    servicio = "Sonarr" if accion == "s" else "Radarr"
+    solo_alta = modo in ("a", "t")         # alta y seguimiento, sin descargar
+    await consulta.answer(f"{'Añadiendo' if solo_alta else 'Enviando'} a "
+                          f"{servicio}…")
+
+    # con `g` se pide la release entera y con `u` sus ultimos capitulos: los
+    # dos necesitan los ficheros del bloque
+    ficheros: list = []
+    if modo in ("g", "u"):
+        titulo, error = await _ficha_de(title_id)
+        if titulo is None and (solo_alta or modo == "u"):
+            # el alta necesita la ficha y los ultimos, sus capitulos; con `g`
+            # se sigue: el hash del boton basta para encargar la release, que
+            # es lo que hacia el boton de siempre si la API no respondia
+            await _responder(update, error or "No encuentro esa ficha.")
+            return
+        if titulo is not None:
+            imdb_id = imdb_id or titulo.imdb_id
+            release = _release_con(titulo, hash_fichero)
+            if release is not None:
+                ficheros = list(release.ficheros)
+                temporada = temporada or (release.temporada or 0)
+
+    saltados = 0
+    if modo == "u":
+        if not ficheros:                   # la ficha ya no trae esa release
+            await _responder(update, "⚠️ Esa release ya no está en la ficha; "
+                                     "prueba /buscar.")
+            return
+        # solo los ultimos y solo los que falten: si Sonarr ya tiene el
+        # capitulo, encargarlo otra vez no aporta nada y gasta cola
+        recientes = _ultimos(ficheros)
+        ya = await asyncio.to_thread(arr.ya_tengo, imdb_id, recientes)
+        ficheros = [fichero for fichero in recientes if fichero.hash not in ya]
+        saltados = len(recientes) - len(ficheros)
+        if not ficheros:
+            await _responder(
+                update, f"🎬 {servicio} ya tiene esos capítulos: no hay nada "
+                        "que encargar.")
+            return
+
+    if not ficheros and not solo_alta:
+        fichero = next((fichero for fichero in getattr(recordada, "ficheros", ())
+                        if fichero.hash == hash_fichero), None)
+        ficheros = [fichero] if fichero is not None else []
+
+    principal = ficheros[0] if ficheros else None
+    elink = str((principal.elink if principal else "")
+                or (almacen.fichero(hash_fichero) or {}).get("elink") or "")
+    extras = ([(fichero.hash, fichero.elink) for fichero in ficheros[1:]]
+              or None)
+    # el que manda es el que va primero: con `u` no es el del boton (se salta
+    # los que ya estan) y con `g` puede haber pulsado el `⋯` de un capitulo
+    # cualquiera, no el primero de la release
+    primero = principal.hash if principal is not None else hash_fichero
+    if accion == "s":
+        texto = await asyncio.to_thread(
+            arr.anadir_serie, imdb_id, primero, temporada or None, elink,
+            extras=extras, solo_alta=solo_alta, completa=(modo == "t"))
+    else:
+        texto = await asyncio.to_thread(
+            arr.anadir_pelicula, imdb_id, primero, elink, extras=extras,
+            solo_alta=solo_alta)
+
+    if saltados:
+        texto += (f"\nℹ️ {saltados} de los {saltados + len(ficheros)} más "
+                  f"recientes ya estaban en {servicio}.")
+    usuario = consulta.from_user.id if consulta.from_user else None
+    almacen.anotar_anadido(f"{servicio.lower()}:{title_id}", usuario)
+    # el teclado se queda puesto: desde la ficha se puede pedir otra release
+    await _responder(update, texto)
+
+
+# --- consola: --preview, --sembrar y arranque -------------------------------
+def _preview(cuantos: int = 5, sin_html: bool = False) -> int:
+    """Pinta los avisos mas recientes sin Telegram, sin .env de Telegram."""
+    try:
+        titulos = hispashare.recientes(1)
+    except hispashare.ErrorHispashare as error:
+        print(f"No pude leer la API: {error}")
+        print("Revisa HISPASHARE_API_TOKEN en .env (mira .env.example).")
+        return 1
+    if not titulos:
+        print("La API no ha devuelto ninguna ficha.")
+        return 1
+    print(f"Cuota de la API: {hispashare.cupo()}\n")
+    for titulo in titulos[:cuantos]:
+        anunciadas = novedades.ultima(titulo.ficheros)
+        if not anunciadas:
+            print("=" * 72)
+            print(f"Ficha #{titulo.id} · sin releases con elink válido")
+            continue
+        clave, detalle = novedades.clasificar(titulo, anunciadas,
+                                              novedades.SIN_ANTECEDENTES)
+        # el orden de los botones, igual que en _enviar_lote: lo anunciado
+        # delante (un boton por episodio nuevo) y el contador de releases
+        todas = _releases_de_la_ficha(titulo)
+        texto, _ = formato.ficha(
+            titulo, anunciadas, formato.etiqueta(clave, detalle),
+            total=len(todas))
+        print("=" * 72)
+        print(f"Ficha #{titulo.id} · tipo {titulo.tipo} · IMDb {titulo.imdb_id or '—'}")
+        print(f"Portada: {titulo.cover or '(sin portada)'}")
+        print("-" * 72)
+        print(formato.plano(texto) if sin_html else texto)
+        print("-" * 72)
+        teclado = _teclado(titulo, anunciadas, len(todas))
+        for fila in teclado.inline_keyboard:
+            print("   ".join(f"[{boton.text}]" for boton in fila))
+        print()
+    return 0
+
+
+def _preview_ficha(title_id: int = 0) -> int:
+    """Pinta la ficha completa —todas sus paginas— como la vera Telegram.
+
+    Con `title_id` 0 se usa el primer titulo de /titles, que es el que se ve en
+    `--preview`: asi se compara el aviso con su ficha sin buscar el id.
+    """
+    try:
+        if title_id:
+            almacen.iniciar()
+            guardada = almacen.ficha(title_id) or {}
+            titulo = hispashare.por_id(title_id, guardada.get("nombre") or "",
+                                       guardada.get("imdb_id") or "")
+        else:
+            titulo = next(iter(hispashare.recientes(1)), None)
+    except hispashare.ErrorHispashare as error:
+        print(f"No pude leer la API: {error}")
+        return 1
+    if titulo is None:
+        print(f"La API no encuentra la ficha {title_id or '(ninguna)'}.")
+        return 1
+
+    releases = _releases_de_la_ficha(titulo)
+    paginas = formato.ficha_completa(titulo, releases, "",
+                                     limite=formato.LIMITE_PIE)
+    print(f"Ficha #{titulo.id} · {titulo.nombre} · {len(releases)} release(s) "
+          f"· {len(titulo.ficheros)} fichero(s) · {len(paginas)} página(s) · "
+          f"límite {formato.LIMITE_PIE} caracteres (el pie de una foto)\n")
+    for numero, (texto, en_pagina) in enumerate(paginas, 1):
+        print("=" * 72)
+        print(f"Página {numero}/{len(paginas)} · {len(texto)} caracteres")
+        print("-" * 72)
+        print(formato.plano(texto))
+        print("-" * 72)
+        for fila in _teclado_ficha(titulo, en_pagina, numero - 1,
+                                   len(paginas)).inline_keyboard:
+            print("   ".join(f"[{boton.text}]" for boton in fila))
+        print()
+    return 0
+
+
+def _sembrar() -> int:
+    """Apuntar lo que hay ahora mismo para no avisar de golpe de todo."""
+    lotes, resumen = detectar()
+    print(f"Base sembrada: {resumen['titulos']} ficha(s) leidas, "
+          f"{resumen['ficheros']} fichero(s) apuntados, "
+          f"{len(lotes)} aviso(s) descartados a proposito.")
+    return 0
+
+
+def _rellenar() -> int:
+    """Rellena el elink de los ficheros apuntados antes de guardarlo.
+
+    Vuelve a leer las PAGINAS de la API sin marcador: los ficheros conocidos
+    solo reciben su elink (no se avisa de nada, no se toca el marcador). Con
+    ese elink, arr.py puede fabricar el magnet de mularr para los botones.
+    """
+    antes = almacen.sin_elink()
+    titulos = hispashare.recientes(PAGINAS, None)
+    if not titulos:
+        print("La API no ha devuelto ninguna ficha.")
+        return 1
+    for titulo in titulos:
+        almacen.apuntar_titulo(titulo)
+        almacen.apuntar_ficheros(titulo.id, titulo.ficheros)
+    despues = almacen.sin_elink()
+    print(f"Leidas {len(titulos)} ficha(s): elink rellenado en "
+          f"{antes - despues} fichero(s), quedan {despues} sin elink "
+          f"(fuera de las {PAGINAS} página(s) leidas).")
+    return 0
+
+
+async def _arranque(app: Application) -> None:
+    """post_init: menu de comandos y una linea de log con el resumen."""
+    try:
+        await app.bot.set_my_commands([
+            BotCommand("novedades", "últimas novedades de Hispashare"),
+            BotCommand("buscar", "buscar una ficha"),
+            BotCommand("filtrar", "qué avisos llegan a este chat"),
+            BotCommand("suscribir", "activar los avisos aquí"),
+            BotCommand("baja", "dejar de recibir avisos"),
+            BotCommand("estado", "cupo, base de datos y Radarr/Sonarr"),
+            BotCommand("sondear", "mirar novedades ahora mismo"),
+            BotCommand("ayuda", "qué hace el bot y cómo se usa"),
+        ])
+    except TelegramError as error:
+        LOG.warning("no pude publicar el menu de comandos: %s", error)
+    chats, activos = almacen.total_chats()
+    LOG.info("bot arriba: %s chat(s), %s con avisos · sondeo cada %s min · "
+             "%s página(s)", chats, activos, POLL_MINUTOS, PAGINAS)
+
+    aviso = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
+    if aviso:
+        try:
+            await app.bot.send_message(
+                chat_id=int(aviso),
+                text=(f"🤖 <b>Hispa-bot conectado</b>\n{chats} chat(s) en la base, "
+                      f"{activos} con avisos.\nSondeo cada {POLL_MINUTOS} min."),
+                parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        except (TelegramError, ValueError) as error:
+            LOG.warning("no pude avisar a TELEGRAM_CHAT_ID=%s: %s", aviso, error)
+
+
+
+# --- entrada ----------------------------------------------------------------
+def _argumentos(argv=None) -> argparse.Namespace:
+    analizador = argparse.ArgumentParser(
+        prog="bot.py", description="Avisos de novedades de hispashare.org en Telegram")
+    analizador.add_argument(
+        "--preview", nargs="?", type=int, const=5, metavar="N",
+        help="pinta los N avisos más recientes y sale (sin Telegram ni base de datos)")
+    analizador.add_argument(
+        "--plano", action="store_true",
+        help="con --preview, sin etiquetas HTML")
+    analizador.add_argument(
+        "--ficha", nargs="?", type=int, const=0, metavar="ID",
+        help="pinta la ficha completa por páginas y sale (0 o sin ID: el último título)")
+    analizador.add_argument(
+        "--sembrar", action="store_true",
+        help="apunta lo que hay ahora sin avisar y sale")
+    analizador.add_argument(
+        "--rellenar", action="store_true",
+        help="guarda el elink de los ficheros ya apuntados antes de que se guardara y sale")
+    analizador.add_argument("--debug", action="store_true", help="log detallado")
+    return analizador.parse_args(argv)
+
+
+def _utf8() -> None:
+    """La consola de Windows usa cp1252 y los emojis del preview la revientan."""
+    for flujo in (sys.stdout, sys.stderr):
+        try:
+            flujo.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
+def _configurar_log(debug: bool = False) -> None:
+    pedido = (os.getenv("LOG_NIVEL") or "INFO").strip().upper()
+    if pedido == "DEBUG":
+        debug = True
+    logging.basicConfig(
+        level=logging.DEBUG if debug else logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%d/%m %H:%M:%S",
+        handlers=[logging.StreamHandler(sys.stdout)],
+    )
+    for ruidoso in ("httpx", "httpcore", "curl_cffi"):
+        logging.getLogger(ruidoso).setLevel(logging.WARNING)
+
+
+def main(argv=None) -> int:
+    argumentos = _argumentos(argv)
+    _utf8()
+    _configurar_log(argumentos.debug)
+
+    if argumentos.preview is not None:
+        return _preview(argumentos.preview, argumentos.plano)
+    if argumentos.ficha is not None:
+        return _preview_ficha(argumentos.ficha)
+    if argumentos.sembrar:
+        almacen.iniciar()
+        return _sembrar()
+    if argumentos.rellenar:
+        almacen.iniciar()
+        return _rellenar()
+
+    if not TOKEN:
+        print("Falta TELEGRAM_BOT_TOKEN: copia .env.example a .env y rellénalo.")
+        return 2
+    if not hispashare.TOKEN:
+        LOG.warning("sin HISPASHARE_API_TOKEN la API rechazará las peticiones")
+
+    almacen.iniciar()
+    aplicacion = Application.builder().token(TOKEN).post_init(_arranque).build()
+    if aplicacion.job_queue is None:
+        LOG.error("falta el extra job-queue: "
+                  "pip install \"python-telegram-bot[job-queue]\"")
+        return 3
+
+    aplicacion.add_handler(CommandHandler(["start", "ayuda"], cmd_start))
+    aplicacion.add_handler(CommandHandler("novedades", cmd_novedades))
+    aplicacion.add_handler(CommandHandler("buscar", cmd_buscar))
+    aplicacion.add_handler(CommandHandler("filtrar", cmd_filtrar))
+    aplicacion.add_handler(CommandHandler("suscribir", cmd_suscribir))
+    aplicacion.add_handler(CommandHandler("baja", cmd_baja))
+    aplicacion.add_handler(CommandHandler("estado", cmd_estado))
+    aplicacion.add_handler(CommandHandler("sondear", cmd_sondear))
+    # primero los botones con pattern (ficha, lista, submenu, capitulos y
+    # confirmaciones) y al final el de añadir, que recibe todo lo demas
+    aplicacion.add_handler(CallbackQueryHandler(cb_ficha, pattern=r"^f:"))
+    aplicacion.add_handler(CallbackQueryHandler(cb_lista, pattern=r"^v$"))
+    aplicacion.add_handler(CallbackQueryHandler(cb_detalle, pattern=r"^d:"))
+    aplicacion.add_handler(CallbackQueryHandler(cb_capitulos, pattern=r"^p:"))
+    aplicacion.add_handler(CallbackQueryHandler(cb_confirmar, pattern=r"^(q|qt):"))
+    aplicacion.add_handler(CallbackQueryHandler(cb_anadir))
+
+    aplicacion.job_queue.run_repeating(_sonda, interval=POLL_MINUTOS * 60, first=15)
+    LOG.info("sondeo cada %s min sobre %s página(s) · Ctrl+C para parar",
+             POLL_MINUTOS, PAGINAS)
+    aplicacion.run_polling(drop_pending_updates=True,
+                           allowed_updates=Update.ALL_TYPES)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+

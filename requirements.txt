@@ -1,0 +1,7 @@
+# Dependencias del bot de novedades de Hispashare (API -> Telegram)
+# Instalar con:  pip install -r requirements.txt
+
+curl_cffi>=0.7,<0.15        # HTTP con huella de Chrome: la API corta (403) a los clientes sin navegador
+python-telegram-bot[job-queue]>=22,<23 # API de Telegram + planificador (APScheduler)
+python-dotenv>=1.0          # leer los tokens desde .env
+tzdata>=2024.1              # zoneinfo en Windows para Europe/Madrid
