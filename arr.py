@@ -17,7 +17,10 @@ Con eso, "cazar" la release exacta tiene dos caminos:
 2. si su indice todavia no la tiene (lo normal en una serie recien dada de
    alta), el bot fabrica el mismo magnet y lo empuja con `POST /release/push`,
    de modo que la decision la sigue tomando el *arr con su perfil y su lista de
-   seguimiento, pero sin depender del catalogo de mularr.
+   seguimiento, pero sin depender del catalogo de mularr. Con los nombres de
+   hispashare (tildes, sin año, `HD720`...) el *arr contesta a veces "unable to
+   parse": para eso esta `titulo_rescate()`, que prueba el nombre de la ficha
+   con su año y su calidad sin tocar el elink que se descarga.
 """
 from __future__ import annotations
 
@@ -26,6 +29,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -51,22 +55,26 @@ CAZAR = _si(os.getenv("CAZAR_RELEASE"))
 #: Nombre del indexer Torznab de mularr, para elegirlo si hay varios.
 INDEXER = (os.getenv("ARR_INDEXER") or "mularr").strip()
 
-#: Rechazos de Radarr/Sonarr -> lo que se le cuenta al usuario.
+#: Rechazos de Radarr/Sonarr -> lo que se le cuenta al usuario. Se buscan en
+#: orden y, si el patron trae grupos con nombre, se rellenan en el texto: asi
+#: "WEBDL-2160p is not wanted in profile" acaba en "el perfil no admite
+#: WEBDL-2160p", que dice cual es la calidad que sobra.
 MOTIVOS = (
     (r"existing file meets cutoff", "ya lo tienes a esa calidad"),
     (r"existing file and the quality profile does not allow upgrades",
      "ya lo tienes y el perfil no permite mejorarlo"),
     (r"already meets cutoff|already in queue|in queue already",
      "ya hay una descarga igual en la cola"),
-    (r"is not wanted in profile", "el perfil de calidad no la admite"),
+    (r"(?P<calidad>[\w .+\-]+?) is not wanted in profile",
+     "el perfil no admite {calidad}"),
     (r"episode wasn'?t requested", "ese episodio no está en seguimiento"),
     (r"series wasn'?t requested", "la serie no está en seguimiento"),
     (r"movie wasn'?t requested", "la película no está en seguimiento"),
     (r"wrong season|wrong series|wrong movie", "el fichero es de otra temporada"),
-    (r"unable to match to existing (movie|series)",
-     "la ficha no está en la biblioteca: añádela primero"),
-    (r"unable to parse|unknown series|unknown movie",
-     "no supe leer el nombre del fichero"),
+    (r"unable to match|unknown (movie|series)",
+     "no lo reconoce como parte de la ficha"),
+    (r"unable to parse", "no sabe leer el nombre del fichero"),
+    (r"unknown quality|quality .*unknown", "no reconoce la calidad de la release"),
     (r"not a custom format upgrade|custom formats", "los formatos no lo mejoran"),
     (r"blacklist|blocklist", "esa release está en la lista negra"),
     (r"download client", "el cliente de descarga (mularr) no está disponible"),
@@ -120,13 +128,89 @@ def titulo_release(elink: str, hash_fichero: str = "") -> str:
     return re.sub(r"(?:\s*\.\s*){2,}", ".", nombre)
 
 
+def _sin_acentos(texto: str) -> str:
+    """El texto en ASCII: los *arr no casan "Génesis" con "Genesis"."""
+    return (unicodedata.normalize("NFKD", str(texto or ""))
+            .encode("ascii", "ignore").decode().strip())
+
+
+#: Como se llama la calidad en el fichero -> como la entiende el *arr.
+RESOLUCIONES = ((r"2160|3840|micro4k|(?<![a-z0-9])4k", "2160p"),
+                (r"1080", "1080p"), (r"720", "720p"),
+                (r"576|dvd", "576p"), (r"480", "480p"))
+
+#: La fuente, que es lo que mira el perfil: sin ella Radarr da por hecho HDTV.
+FUENTES = ((r"bdremux|blu-?ray|bd-?rip|br-?rip", "BluRay"),
+           (r"web-?dl|webdl", "WEB-DL"),
+           (r"web-?rip", "WEBRip"),
+           (r"hdtv|pdtv", "HDTV"),
+           (r"dvd-?rip|dvd-?r\b|dvd5|dvd9", "DVD"))
+
+
+def _resolucion_del_nombre(elink: str) -> str:
+    nombre = _nombre_fichero(elink).lower()
+    for patron, resolucion in RESOLUCIONES:
+        if re.search(patron, nombre):
+            return resolucion
+    return ""
+
+
+def _fuente_del_nombre(elink: str) -> str:
+    nombre = _nombre_fichero(elink).lower()
+    for patron, fuente in FUENTES:
+        if re.search(patron, nombre):
+            return fuente
+    return ""
+
+
+def _episodio_del_nombre(elink: str) -> str:
+    """El "S03E07" del nombre del fichero, si lo lleva.
+
+    Hispashare usa de todo: "S03E07", "T03E07", "T03C07" y "3x12".
+    """
+    nombre = _nombre_fichero(elink)
+    for patron in (r"[SsTt](\d{1,2})[EeCc](\d{1,3})",
+                   r"(?<![\dA-Za-z])(\d{1,2})x(\d{2,3})(?![\dA-Za-z])"):
+        encontrado = re.search(patron, nombre)
+        if encontrado:
+            temporada, capitulo = int(encontrado.group(1)), int(encontrado.group(2))
+            return f"S{temporada:02d}E{capitulo:02d}"
+    return ""
+
+
+def titulo_rescate(titulo: str, anyo=None, elink: str = "",
+                   episodio: str = "") -> str:
+    """Un nombre que Radarr y Sonarr reconocen seguro: ficha, año y calidad.
+
+    Media hispashare llega como "Terminator.Génesis.(Spanish.English.Subs).
+    HD720.x264-AC3": sin año, con tildes y con resoluciones que no son las de
+    siempre, y el *arr contesta "Unable to parse release". Con la ficha de
+    TMDb/TVDB se compone "Terminator.Genesis.2015.BluRay.720p", que si entiende.
+    La fuente se copia del nombre cuando se reconoce: sin ella el *arr da por
+    hecho HDTV y el perfil puede tirarla. Solo cambia el titulo que se le manda:
+    el magnet sigue llevando el elink de verdad, asi que lo que se descarga es
+    el fichero avisado.
+    """
+    piezas = [re.sub(r"[^A-Za-z0-9]+", ".", _sin_acentos(titulo)).strip(" .")]
+    if anyo:
+        piezas.append(str(int(anyo)))
+    if episodio:
+        piezas.append(episodio)
+    piezas.append(_fuente_del_nombre(elink))
+    piezas.append(_resolucion_del_nombre(elink))
+    return ".".join(pieza for pieza in piezas if pieza)
+
+
+#: Rechazos que un titulo mejor puede arreglar (el fichero no esta mal: es que
+#: el *arr no sabe que ficha es, o con que calidad se come el nombre).
+_NO_RECONOCE = re.compile(r"unable to (parse|match)"
+                          r"|unknown (movie|series|quality)")
+
+
 def _no_reconoce(decision: dict) -> bool:
-    """El *arr no ha sabido de que ficha era el fichero que le empujamos."""
-    for motivo in decision.get("rejections") or []:
-        if re.search(r"unable to (parse|match)|unknown (movie|series)",
-                     str(motivo).lower()):
-            return True
-    return False
+    """El *arr no ha sabido leer la release que le empujamos."""
+    return any(_NO_RECONOCE.search(str(motivo).lower())
+               for motivo in decision.get("rejections") or [])
 
 
 def _fecha_arr(fecha=None) -> str:
@@ -276,7 +360,7 @@ class Servicio:
         return self._indexer or None
 
     def empujar(self, hash_fichero: str, elink: str, fecha=None,
-                titulo: str = "") -> dict:
+                titulo: str = "", rescate: str = "") -> dict:
         """Manda al *arr una release que mularr aun no anuncia.
 
         Se fabrica el mismo magnet que publicaria su feed y se manda a
@@ -286,15 +370,18 @@ class Servicio:
 
         El titulo va tal cual lo publica hispashare, que es el que mularr
         anuncia y el que ya conocen los perfiles (formatos personalizados
-        incluidos). Si el *arr contesta que no sabe de que ficha es, se
-        reintenta con `titulo_release()`.
+        incluidos). Si el *arr contesta que no sabe leerlo ("unable to parse",
+        "unknown quality", "unable to match"), se reintenta con el titulo
+        limpio de `titulo_release()` y, si hace falta, con `rescate`: el
+        nombre de la ficha con su año y su calidad, que `titulo_rescate()`
+        compone. Se para en la primera decision que no sea un "no lo
+        reconozco": si el perfil la rechaza, ningun titulo lo arregla.
         """
         enlace = magnet(elink, hash_fichero)
         if not enlace:
             raise ErrorArr("esa release no trae un elink eD2K válido")
         partes = str(elink or "").split("|")
         cuerpo = {
-            "title": titulo or _nombre_fichero(elink) or hash_fichero,
             "downloadUrl": enlace,
             "magnetUrl": enlace,
             "protocol": "torrent",
@@ -308,10 +395,16 @@ class Servicio:
         if indexer:
             cuerpo["indexerId"] = indexer["id"]
             cuerpo["indexer"] = indexer["name"]
-        decision = self._push(cuerpo)
-        if not titulo and _no_reconoce(decision):
-            cuerpo["title"] = titulo_release(elink, hash_fichero)
+        candidatos = [candidato for candidato in dict.fromkeys(
+            (titulo, _nombre_fichero(elink),
+             titulo_release(elink, hash_fichero), rescate))
+            if candidato and candidato.strip()]
+        decision: dict = {}
+        for candidato in candidatos or [hash_fichero]:
+            cuerpo["title"] = candidato
             decision = self._push(cuerpo)
+            if not _no_reconoce(decision):
+                break
         return decision
 
     def _push(self, cuerpo: dict) -> dict:
@@ -538,22 +631,31 @@ def _motivos(release: dict) -> str:
             continue
         texto = str(motivo)
         for patron, traduccion in MOTIVOS:
-            if re.search(patron, texto.lower()):
-                if traduccion not in motivos:
-                    motivos.append(traduccion)
+            encontrado = re.search(patron, texto, flags=re.IGNORECASE)
+            if encontrado:
+                try:
+                    frase = traduccion.format(**encontrado.groupdict())
+                except (KeyError, IndexError):
+                    frase = traduccion
+                if frase not in motivos:
+                    motivos.append(frase)
                 break
         else:
             motivos.append(texto[:120])
     return esc("; ".join(motivos[:3])) or "sin permisos en el perfil"
 
 
-def _en_cola(servicio: Servicio, releases, pendientes) -> list[str]:
+def _en_cola(servicio: Servicio, releases, pendientes,
+             rescate: str = "") -> list[str]:
     """Encarga en el *arr los ficheros pedidos y cuenta lo que ha pasado.
 
     `pendientes` es [(hash, elink)] en el orden que se quieren, porque una
     release de hispashare puede ser los ocho capitulos de una temporada. Cada
     fichero se busca primero en lo que ya ve el *arr (el guid lleva el hash
     eD2K) y, si mularr todavia no lo anuncia, se le empuja el magnet del elink.
+    `rescate` es el titulo de `titulo_rescate()` para cuando el *arr se atasca
+    con el nombre que publica mularr (aunque ya lo tenga en su indice, si no
+    lo sabe leer no hay nada que coger: hay que empujarlo con otro nombre).
     Devuelve las lineas del mensaje (vacio si no habia nada que encargar).
     """
     from formato import esc
@@ -567,7 +669,11 @@ def _en_cola(servicio: Servicio, releases, pendientes) -> list[str]:
     rechazos: list[str] = []
     for hash_fichero, elink in pedidos:
         objetivo = _por_hash(releases, hash_fichero)
-        if objetivo is not None:
+        # si el *arr no sabe leerla, cogerla daria el mismo rechazo: se prueba
+        # el push con el titulo de rescate
+        ilegible = (objetivo is not None and bool(objetivo.get("rejected"))
+                    and _no_reconoce(objetivo))
+        if objetivo is not None and not ilegible:
             if objetivo.get("rejected"):
                 rechazos.append(_motivos(objetivo))
                 continue
@@ -575,9 +681,11 @@ def _en_cola(servicio: Servicio, releases, pendientes) -> list[str]:
             encargados.append(_nombre_release(objetivo))
             continue
         if not elink:
+            if objetivo is not None:
+                rechazos.append(_motivos(objetivo))
             continue
         try:
-            decision = servicio.empujar(hash_fichero, elink)
+            decision = servicio.empujar(hash_fichero, elink, rescate=rescate)
         except ErrorArr as error:
             rechazos.append(esc(str(error)))
             continue
@@ -707,20 +815,27 @@ def anadir_pelicula(imdb_id: str, hash_fichero: str = "", elink: str = "",
         return "\n".join(lineas)
 
     ficha_id = pelicula.get("id") or encontrada.get("id")
+    rescate = titulo_rescate(encontrada.get("title"), encontrada.get("year"),
+                             elink)
     try:
         if cazar:
             lineas_lote = _en_cola(RADARR, RADARR.releases(ficha_id),
-                                   [(hash_fichero, elink)] + list(extras or []))
+                                   [(hash_fichero, elink)] + list(extras or []),
+                                   rescate=rescate)
             if lineas_lote:
                 lineas.extend(lineas_lote)
-                return "\n".join(lineas)
+                if any(linea.startswith("🎯") for linea in lineas_lote):
+                    return "\n".join(lineas)
+                # no ha entrado nada: se cuenta el motivo y se sigue, que aun
+                # queda la busqueda normal
 
         if pelicula.get("hasFile"):
             lineas.append("🎬 La película ya tiene fichero; no se vuelve a descargar.")
             return "\n".join(lineas)
 
         RADARR.buscar_ahora(ficha_id)
-        lineas.append("🔎 No aparecía la release exacta: he lanzado una búsqueda normal.")
+        lineas.append("🔎 No he podido encargar la release exacta: he lanzado "
+                      "una búsqueda normal.")
         return "\n".join(lineas)
     except ErrorArr as error:
         lineas.append(f"⚠️ {error}")
@@ -798,14 +913,19 @@ def anadir_serie(imdb_id: str, hash_fichero: str = "", temporada: int | None = N
         return "\n".join(lineas)
 
     ficha_id = serie.get("id") or encontrada.get("id")
+    rescate = titulo_rescate(encontrada.get("title"), encontrada.get("year"),
+                             elink, _episodio_del_nombre(elink))
     try:
         if cazar:
             lineas_lote = _en_cola(
                 SONARR, SONARR.releases(ficha_id, temporada),
-                [(hash_fichero, elink)] + list(extras or []))
+                [(hash_fichero, elink)] + list(extras or []), rescate=rescate)
             if lineas_lote:
                 lineas.extend(lineas_lote)
-                return "\n".join(lineas)
+                if any(linea.startswith("🎯") for linea in lineas_lote):
+                    return "\n".join(lineas)
+                # no ha entrado nada: se cuenta el motivo y se sigue, que aun
+                # queda la busqueda normal
 
         if temporada is not None:
             pendientes = [episodio for episodio
@@ -816,7 +936,8 @@ def anadir_serie(imdb_id: str, hash_fichero: str = "", temporada: int | None = N
                 return "\n".join(lineas)
 
         SONARR.buscar_ahora(ficha_id, temporada)
-        lineas.append("🔎 No aparecía la release exacta: he lanzado una búsqueda normal.")
+        lineas.append("🔎 No he podido encargar la release exacta: he lanzado "
+                      "una búsqueda normal.")
         return "\n".join(lineas)
     except ErrorArr as error:
         lineas.append(f"⚠️ {error}")

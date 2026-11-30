@@ -1,5 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Prueba del modelo de releases: ficheros -> releases (hispashare.releases)."""
+"""Prueba del modelo de releases y de la entrega a los *arr.
+
+Ficheros -> releases (`hispashare.releases`), el aviso del reenvio al arrancar
+y los rechazos de Radarr/Sonarr: como se traducen y con que titulo se reintenta
+el push cuando el *arr no sabe leer el nombre del fichero.
+"""
 import asyncio
 import os
 import sys
@@ -10,6 +15,7 @@ import types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bot
+import arr
 import formato
 import hispashare
 import novedades
@@ -314,8 +320,132 @@ async def sexta_prueba():
         bot._ficha_de, bot.ESPERA_ENVIO, bot.AVISO_REINICIO = originales[4:]
 
 
+def septima_prueba():
+    print("\n7) Cuando el *arr no lee el nombre: motivo claro y título de rescate")
+    # 1. el rechazo por perfil dice qué calidad sobra (el caso del aviso 4K
+    # con un perfil de 1080p: "WEBDL-2160p is not wanted in profile")
+    for rechazo, esperado in (
+            ("WEBDL-2160p is not wanted in profile", "no admite WEBDL-2160p"),
+            ("Unable to parse release", "no sabe leer el nombre"),
+            ("Unknown Movie. Unable to match to correct movie", "no lo reconoce"),
+            ("Unknown Quality", "no reconoce la calidad")):
+        motivo = arr._motivos({"rejections": [rechazo]})
+        revisar(esperado in motivo, f"{rechazo!r} -> {motivo!r}")
+
+    # 2. el titulo de rescate: sin tildes, con año y con la calidad del fichero
+    elink = ("ed2k://|file|Terminator.Génesis.(Spanish.English.Subs).HD720."
+             "x264-AC3.by.KaNyO.mkv|1000|" + "b" * 32 + "|/")
+    rescate = arr.titulo_rescate("Terminator Génesis", 2015, elink)
+    revisar(rescate == "Terminator.Genesis.2015.720p",
+            f"título de rescate: {rescate!r}")
+    revisar(arr._episodio_del_nombre(
+        "ed2k://|file|Serie.(2019).(T03E07).HDTV.1080p.mkv|1|" + "c" * 32 + "|/")
+        == "S03E07", "el S03E07 sale también de los nombres con T03E07")
+    # la fuente se copia del nombre: sin ella el *arr da por hecho HDTV
+    bdrip = arr.titulo_rescate(
+        "Terminator Génesis", 2015,
+        "ed2k://|file|Terminator.Genesis.(2015).BDrip.1080p.x264.mkv|1|"
+        + "d" * 32 + "|/")
+    revisar(bdrip == "Terminator.Genesis.2015.BluRay.1080p",
+            f"con BDrip la fuente no se pierde: {bdrip!r}")
+    web = arr.titulo_rescate(
+        "Serie X", 2019,
+        "ed2k://|file|Serie.X.(2019).3x12.WEB-DL.1080p.mkv|1|" + "e" * 32 + "|/",
+        arr._episodio_del_nombre(
+            "ed2k://|file|Serie.X.(2019).3x12.WEB-DL.1080p.mkv|1|"
+            + "e" * 32 + "|/"))
+    revisar(web == "Serie.X.2019.S03E12.WEB-DL.1080p",
+            f"y con WEB-DL y episodio: {web!r}")
+
+    # 3. el push prueba títulos hasta que el *arr lo entiende (sin red: un
+    # doble que apunta los títulos y contesta lo que se le diga)
+    class ArFalso(arr.Servicio):
+        nombre = "radarr"
+
+        def __init__(self, respuestas):
+            super().__init__()
+            self.titulos = []
+            self.respuestas = list(respuestas)
+
+        def indexer_torznab(self):
+            return None
+
+        def _push(self, cuerpo):
+            self.titulos.append(cuerpo["title"])
+            return self.respuestas.pop(0)
+
+    falso = ArFalso([{"rejections": ["Unable to parse release"]},
+                     {"approved": True, "title": "rescate"}])
+    decision = falso.empujar("b" * 32, elink, rescate=rescate)
+    revisar(decision.get("approved"), "la cascada acaba encargando la release")
+    revisar(len(falso.titulos) == 2,
+            f"dos intentos: el del fichero y su versión limpia ({falso.titulos})")
+    revisar(falso.titulos[0] != falso.titulos[1],
+            "el segundo título no repite el primero")
+
+    falso = ArFalso([{"rejections": ["Unable to parse release"]},
+                     {"rejections": ["Unknown Quality"]},
+                     {"approved": True}])
+    falso.empujar("b" * 32, elink, rescate=rescate)
+    revisar(falso.titulos[-1] == rescate,
+            f"y si tampoco, prueba el de la ficha: {falso.titulos}")
+
+    falso = ArFalso([{"rejections": ["WEBDL-2160p is not wanted in profile"]}])
+    falso.empujar("b" * 32, elink, rescate=rescate)
+    revisar(len(falso.titulos) == 1,
+            "si el perfil la rechaza no se insiste con más nombres")
+
+    # 4. _en_cola: una release que el *arr tiene en el índice pero no sabe
+    # leer no se coge (daría el mismo rechazo): se empuja con el rescate
+    class ColaFalsa:
+        titulo = "Radarr"
+
+        def __init__(self):
+            self.cogidas = []
+            self.empujes = []
+
+        def coger(self, release):
+            self.cogidas.append(release.get("title"))
+
+        def empujar(self, hash_fichero, elink, fecha=None, titulo="",
+                    rescate=""):
+            self.empujes.append(rescate)
+            return {"approved": True, "title": rescate}
+
+    ilegible = [{"guid": "b" * 32, "title": "Terminator.Génesis.(Spanish)",
+                 "rejected": True, "rejections": ["Unable to parse release"]}]
+    cola = ColaFalsa()
+    lineas = arr._en_cola(cola, ilegible, [("b" * 32, elink)], rescate=rescate)
+    revisar(not cola.cogidas and cola.empujes == [rescate],
+            f"no se coge la ilegible y se empuja el rescate: {cola.empujes}")
+    revisar(any(linea.startswith("🎯") for linea in lineas),
+            f"y el mensaje dice que la está bajando: {lineas}")
+
+    # con el perfil en contra no hay nada que empujar: se cuenta el motivo
+    perfil = [{"guid": "b" * 32, "title": "Terminator.5.Genesis.Micro4K",
+               "rejected": True,
+               "rejections": ["WEBDL-2160p is not wanted in profile"]}]
+    cola = ColaFalsa()
+    lineas = arr._en_cola(cola, perfil, [("b" * 32, elink)], rescate=rescate)
+    revisar(not cola.cogidas and not cola.empujes,
+            "el rechazo del perfil no se reintenta a lo tonto")
+    revisar(any("WEBDL-2160p" in linea for linea in lineas),
+            f"y el mensaje nombra la calidad: {lineas}")
+
+    # una release que sí se puede coger no se empuja
+    buena = [{"guid": "b" * 32, "title": "Terminator.5.Genesis.BDrip.1080p",
+              "rejected": False, "rejections": []}]
+    cola = ColaFalsa()
+    lineas = arr._en_cola(cola, buena, [("b" * 32, elink)], rescate=rescate)
+    revisar(cola.cogidas == [buena[0]["title"]] and not cola.empujes,
+            f"la que el *arr ve bien se coge tal cual: {cola.cogidas}")
+    revisar(any("BDrip" in linea for linea in lineas),
+            f"con su nombre en el mensaje: {lineas}")
+
+
 asyncio.run(quinta_prueba())
 asyncio.run(sexta_prueba())
+septima_prueba()
 print()
 if fallos:
     print(f"FALLOS ({len(fallos)}):")

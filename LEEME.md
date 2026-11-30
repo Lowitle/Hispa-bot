@@ -197,11 +197,19 @@ pulsar el botón el bot:
    **esa** release y no otra. Cuando el botón pide una release entera (la
    ficha), hace lo mismo con cada uno de sus ficheros —los ocho capítulos— con
    una sola alta y una sola consulta de releases.
-3. Si no aparece (indexer lento, release retirada) o viene rechazada por el
-   perfil, lo dice; si mularr aún no la anuncia, fabrica el magnet con el elink
-   y lo empuja con `/release/push`. Y si ni así, cae a `MoviesSearch` /
-   `SeasonSearch` / `SeriesSearch`. En series, si esa temporada ya está
-   completa, no busca nada.
+3. Si no aparece (indexer lento, release retirada) o viene rechazada, lo dice.
+   Si mularr aún no la anuncia, fabrica el magnet con el elink y lo empuja con
+   `/release/push`. Y si el \*arr **no sabe leer el nombre** —`Unable to parse
+   release`, `Unknown Quality`, `Unable to match`—, que es lo normal con los
+   nombres de hispashare (tildes, sin año, `HD720`, `Micro4K`…), repite el push
+   con el título limpio y, por último, con el de la ficha: `Título Año Fuente
+   Calidad` (`Terminator.Genesis.2015.BluRay.720p`), que sí entiende. Solo
+   cambia el nombre que se le manda: el magnet sigue llevando el elink de
+   verdad, así que se descarga el fichero avisado. Si el perfil de calidad
+   rechaza esa calidad (por ejemplo un perfil de 1080p con una release
+   `WEBDL-2160p`), el mensaje dice cuál es y no se insiste. Y si al final no
+   entra nada, cae a `MoviesSearch` / `SeasonSearch` / `SeriesSearch`. En
+   series, si esa temporada ya está completa, no busca nada.
 
 El mensaje de respuesta siempre cuenta qué ha pasado: añadida, ya estaba,
 temporada puesta en seguimiento, release rechazada con el motivo…
@@ -285,8 +293,9 @@ mensaje aparte, paginado y con los comentarios recortados.
 
 Los scripts de `pruebas\` comprueban los callbacks, los teclados y el modelo de
 releases **sin hablar con Telegram, con la API ni con el \*arr**: las fichas se
-construyen a mano y `anadir_serie`, `anadir_pelicula` y `ya_tengo` se sustituyen
-por dobles que apuntan lo que reciben. No hacen falta tokens ni conexión.
+construyen a mano y `anadir_serie`, `anadir_pelicula`, `_en_cola` y `ya_tengo`
+se sustituyen por dobles que apuntan lo que reciben. No hacen falta tokens ni
+conexión.
 
 ```bat
 python pruebas\prueba_callbacks.py
@@ -303,7 +312,7 @@ directorio: cada uno calcula la raíz del proyecto desde su propia ruta.
 | Script | Qué cubre |
 | --- | --- |
 | `prueba_callbacks.py` | `cb_ficha` y `cb_anadir`, paginación de la ficha y que todo `callback_data` cabe en 64 bytes. |
-| `prueba_entregas.py` | Agrupación de ficheros en releases, el texto de la ficha y el reenvío del último aviso al arrancar. |
+| `prueba_entregas.py` | Agrupación de ficheros en releases, el texto de la ficha, el reenvío del último aviso al arrancar y los rechazos del \*arr (motivo traducido y título de rescate). |
 | `prueba_serie.py` | `Titulo.es_serie`: Radarr o Sonarr, temporada del alta y anotación del añadido. |
 | `prueba_capturar.py` | El menú de descargas: release entera, últimos N, elegir capítulo, solo alta, el `🔥` del aviso y la ayuda. |
 
