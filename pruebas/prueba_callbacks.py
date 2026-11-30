@@ -112,7 +112,10 @@ async def probar():
         primero = consulta2.teclado.inline_keyboard[0][0].text
         revisar(primero.startswith("➕ "),
                 "la pagina 2 empieza con su primer boton de release")
-        revisar(primero[2:] in bot.formato.plano(texto2),
+        # el boton añade el rango de capitulos detras de la cabecera, y en el
+        # texto ese rango va en su propia linea: se compara solo la cabecera
+        cabecera_boton = primero[2:].split(" · T")[0]
+        revisar(cabecera_boton in bot.formato.plano(texto2),
                 f"y el boton se llama como su cabecera ({primero!r})")
 
     print("\n3) cb_ficha en un mensaje de TEXTO (sin portada)")
@@ -182,13 +185,15 @@ async def probar():
     etiquetas = [b.text for fila in kb.inline_keyboard for b in fila]
     callbacks = [b.callback_data for fila in kb.inline_keyboard for b in fila
                  if (b.callback_data or "").startswith(("r", "s"))]
-    revisar(sum(1 for t in etiquetas if t.startswith("➕")) == 1,
-            f"un solo boton de añadir: {etiquetas}")
+    revisar(sum(1 for t in etiquetas if t.startswith("🔥")) == 1,
+            f"un solo boton de pedir: {etiquetas}")
     revisar(len(etiquetas) == 4, f"cuatro botones en total: {etiquetas}")
     revisar(any("release" in t for t in etiquetas),
             f"el contador habla de releases: {etiquetas}")
     revisar(all(d.startswith("rg:") for d in callbacks),
-            f"y el ➕ del aviso de pelicula ya pide la release: {callbacks}")
+            f"y el 🔥 del aviso de pelicula ya pide la release: {callbacks}")
+    revisar("⚙️ Otras opciones" in etiquetas,
+            f"y al lado, el submenu de descargas: {etiquetas}")
 
     print("\n6b) El boton de la ficha pide la release entera ('rg:')")
     kb_ficha = bot._teclado_ficha(peli, todas, 0, 1)
@@ -206,10 +211,10 @@ async def probar():
     await bot.cb_ficha(FalsoUpdate(consulta6), None)
     textos = [b.text for fila in consulta6.teclado.inline_keyboard for b in fila]
     revisar("‹ Volver a la lista" in textos, f"la ficha ofrece volver: {textos}")
-    revisar(textos[-1] == "🔗 Ficha en Hispashare", "la web sigue la ultima")
+    revisar(textos[-1] == "🔗 Ver en Hispashare", "la web sigue la ultima")
 
     consulta7 = FalsaConsulta("v", FalsoMensaje("ficha", con_foto=False, mensaje=77))
-    await bot.cb_lista(FalsoUpdate(consulta7), None)
+    await bot.cb_volver(FalsoUpdate(consulta7), None)
     tipo7, texto7 = consulta7.editado or ("", "")
     revisar(tipo7 == "texto", "vuelve reescribiendo el mismo mensaje")
     revisar("Últimas 2 novedades" in texto7

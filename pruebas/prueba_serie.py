@@ -92,7 +92,11 @@ async def probar():
     revisar(all(any(t.startswith(f"➕ {cabecera}") for cabecera in cabeceras)
                 for t, _ in botones),
             "cada boton empieza por la cabecera en negrita de su release")
-    revisar("T02" in botones[0][0] and "T01" in botones[1][0],
+    revisar(all(texto.startswith(f"➕ {cabecera}")
+                and (not release.temporada
+                     or f"T{int(release.temporada):02d}" in texto)
+                for (texto, _), release, cabecera
+                in zip(botones, releases, cabeceras)),
             "dos temporadas con la misma cabecera se separan por la temporada")
 
     print("\n3b) Cabecera larguisima que se repite: no se corta ni se confunde")
@@ -119,7 +123,7 @@ async def probar():
     print("\n4) Botones del aviso (un fichero suelto)")
     aviso = bot._teclado(maraton, maraton.ficheros[:1], total=len(releases))
     textos = [b.text for filas_ in aviso.inline_keyboard for b in filas_]
-    revisar(textos[0].startswith("➕ Sonarr"), f"el primero es de Sonarr: {textos[0]}")
+    revisar(textos[0] == "🔥 ¡Lo quiero!", f"el primero es ¡Lo quiero!: {textos[0]}")
     revisar("ficheros" not in textos[0], "ya no cuenta ficheros: es una serie")
 
     print("\n5) El alta va a arr.anadir_serie con su temporada")

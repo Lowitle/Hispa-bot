@@ -14,18 +14,25 @@ Decisiones que conviene saber antes de tocar nada:
   que una pasada normal cueste una sola peticion, y el hash eD2K evita repetir
   el aviso cuando la web solo reordena releases.
 * **Un aviso por novedad**, no por ficha: si una serie publica T03E01..E05 de
-  golpe, el aviso habla solo de lo ultimo (el resto, en los botones); si una
-  pelicula antigua reaparece con ocho releases, el aviso enseña la de hoy y no
-  la 2160p de hace meses; si ya se aviso, no.
+  golpe, el aviso habla solo de lo ultimo (el resto, en «Ver ficha completa»);
+  si una pelicula antigua reaparece con ocho releases, el aviso enseña la de
+  hoy y no la 2160p de hace meses; si ya se aviso, no.
 * **La base manda.** La primera vez se siembra en silencio (o se avisan los
   SEMILLA_NOTIFICAR titulos mas nuevos) para no escupir medio catalogo.
 * **Cazar es opcional.** Con CAZAR_RELEASE=1, al pulsar el boton se busca en el
   *arr la release cuyo guid lleva el hash eD2K avisado y se descarga esa; si no
   aparece, se fabrica el magnet de mularr con el elink y se empuja con
   /release/push. Si ni asi, se lanza una busqueda normal.
-* **Se navega sin salir del mensaje.** El aviso solo lleva el boton de lo
-  anunciado; el resto de la ficha (sinopsis y todas las releases, con un boton
-  por release) se abre con el boton "Ficha completa", que **reescribe el propio
+* **Reiniciar sirve para ver los cambios.** El ultimo aviso enviado se apunta en
+  la base (`ultimo_aviso`) y, al arrancar, se reenvia a los chats activos con un
+  "🔁 Bot reiniciado" delante: los textos y botones nuevos se ven sin esperar a
+  la siguiente novedad. `AVISO_REINICIO=0` lo desactiva y `AVISO_REINICIO_MIN`
+  (10 por defecto) evita repetir la misma ficha si el bot se reinicia en bucle.
+* **Se navega sin salir del mensaje.** El aviso lleva solo el boton de lo
+  anunciado —un unico «¡Lo quiero!», el de la release que cuenta el texto, aunque
+  el lote traiga dos calidades—; el resto de la ficha (sinopsis y todas las
+  releases, con un boton por release) se abre con «🔵 Ver ficha completa», que
+  **reescribe el propio
   mensaje** en vez de mandar uno nuevo. Telegram no tiene forma de saltar a un
   mensaje, pero asi no hace falta: la conversacion no se mueve y se puede seguir
   bajando por los avisos pendientes sin perder el punto.
@@ -49,10 +56,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import io
+import json
 import logging
 import os
 import re
 import sys
+from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
 
@@ -81,11 +90,24 @@ def _entero(nombre: str, defecto: int) -> int:
         return defecto
 
 
+def _si(nombre: str, por_defecto: bool = True) -> bool:
+    valor = (os.getenv(nombre) or "").strip().lower()
+    if not valor:
+        return por_defecto
+    return valor not in ("0", "no", "false", "off")
+
+
 TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
 POLL_MINUTOS = max(1, _entero("POLL_MINUTOS", 15))
 PAGINAS = max(1, _entero("PAGINAS", 2))
 SEMILLA = max(0, _entero("SEMILLA_NOTIFICAR", 3))
 ESPERA_ENVIO = max(0.0, float(os.getenv("ESPERA_ENVIO") or 1.2))
+#: Al arrancar, reenviar el ultimo aviso: asi se ven los botones nuevos sin
+#: esperar a la siguiente novedad (0 = no reenviar nada).
+AVISO_REINICIO = _si("AVISO_REINICIO", True)
+#: Minutos minimos entre dos reenvios de arranque, para que un reinicio doble
+#: (o una caida en bucle) no repita la misma ficha.
+REINICIO_ESPERA = max(0, _entero("AVISO_REINICIO_MIN", 10))
 
 
 # --- deteccion (sin Telegram, para poder probarla desde consola) ------------
@@ -153,6 +175,13 @@ _CABECERAS: dict[int, str] = {}
 #: una ficha reescribiendo el mismo mensaje (ni peticion nueva ni salto abajo).
 _LISTAS: dict[tuple[int, int], tuple[list, str]] = {}
 _LISTAS_MAX = 30
+#: Adonde vuelve el boton "‹ Volver" de cada mensaje: ("aviso", title_id,
+#: hashes) cuando el mensaje era la notificacion de una novedad —se repinta tal
+#: y como llego, con su "¡Lo quiero!"— o ("lista",) cuando era /novedades o
+#: /buscar. Abrir la ficha, el submenu o la rejilla de capitulos no lo borra:
+#: es el camino de vuelta del mensaje.
+_VOLVER: dict[tuple[int, int], tuple] = {}
+_VOLVER_MAX = 60
 
 
 def _clave_mensaje(consulta) -> tuple[int, int]:
@@ -160,6 +189,22 @@ def _clave_mensaje(consulta) -> tuple[int, int]:
     mensaje = getattr(consulta, "message", None)
     return (int(getattr(mensaje, "chat_id", 0) or 0),
             int(getattr(mensaje, "message_id", 0) or 0))
+
+
+def _recordar_vuelta(chat_id: int, mensaje_id: int, vuelta) -> None:
+    """Guarda de donde salio el mensaje, para que "‹ Volver" sepa adonde ir."""
+    clave = (int(chat_id or 0), int(mensaje_id or 0))
+    _VOLVER.pop(clave, None)
+    if vuelta:
+        _VOLVER[clave] = vuelta
+    while len(_VOLVER) > _VOLVER_MAX:
+        _VOLVER.pop(next(iter(_VOLVER)), None)
+
+
+def _vuelta_de(consulta) -> str:
+    """'aviso', 'lista' o '': lo que ocupaba el mensaje antes de navegar."""
+    guardada = _VOLVER.get(_clave_mensaje(consulta))
+    return guardada[0] if guardada else ""
 
 
 def _recordar_lista(chat_id: int, mensaje_id: int, titulos: list,
@@ -170,6 +215,8 @@ def _recordar_lista(chat_id: int, mensaje_id: int, titulos: list,
     _LISTAS[clave] = (list(titulos), cabecera)
     while len(_LISTAS) > _LISTAS_MAX:
         _LISTAS.pop(next(iter(_LISTAS)), None)
+    _recordar_vuelta(clave[0], clave[1], ("lista",))
+
 
 
 def _recordar(titulo, cabecera: str = "") -> None:
@@ -183,6 +230,36 @@ def _recordar(titulo, cabecera: str = "") -> None:
         _CABECERAS[titulo.id] = cabecera
         while len(_CABECERAS) > _FICHAS_MAX:
             _CABECERAS.pop(next(iter(_CABECERAS)), None)
+
+
+def _recordar_ultimo(titulo, ficheros, cabecera: str) -> None:
+    """Apunta el ultimo aviso mandado: es lo que se reenvia al reiniciar.
+
+    Se guarda la ficha y los hashes del lote (no el texto: los filtros de cada
+    chat pueden cambiar el pie), asi que al arrancar se vuelve a pintar igual
+    que lo haria `_enviar_lote`.
+    """
+    almacen.fijar_estado("ultimo_aviso", json.dumps({
+        "titulo": int(titulo.id),
+        "ficheros": [fichero.hash for fichero in ficheros],
+        "cabecera": cabecera,
+        "cuando": almacen.ahora(),
+    }))
+
+
+def _ultimo_aviso() -> dict | None:
+    """El aviso apuntado por `_recordar_ultimo`, o None si no hay o esta roto."""
+    guardado = almacen.leer_estado("ultimo_aviso")
+    if not guardado:
+        return None
+    try:
+        datos = json.loads(guardado)
+    except (TypeError, ValueError):
+        LOG.warning("el ultimo aviso guardado no es JSON valido: %r", guardado)
+        return None
+    if not isinstance(datos, dict) or not datos.get("titulo"):
+        return None
+    return datos
 
 
 def _releases_de_la_ficha(titulo) -> list:
@@ -215,6 +292,10 @@ AVISO_TEMPORADAS = 3
 AVISO_GB = 10
 #: GB decimales, como los tamanos de la web (`novedades.GB`).
 GB = novedades.GB
+#: Icono de "Ver ficha completa": el logo de Telegram no existe como emoji —solo
+#: como sticker o emoji personalizado— y el texto de un boton no admite emojis
+#: personalizados, asi que se queda el circulo azul del logo.
+ICONO_FICHA = "🔵"
 
 
 def _temporada_de_boton(titulo, release) -> int | None:
@@ -257,19 +338,23 @@ def _servicio(titulo):
     return arr.SONARR if titulo.es_serie else arr.RADARR
 
 
-def _texto_boton(titulo, release) -> str:
-    """'➕ Radarr · BDRip 1080p x265 · Gambor' o '➕ Sonarr · T03E01-E08 · …'.
+def _texto_quiero(titulo, release, varias: bool = False) -> str:
+    """'🔥 ¡Lo quiero!': el boton de la notificacion, sin mas.
 
-    Es el boton del aviso, que anuncia un fichero suelto: dice el servicio y,
-    si es de serie, los capitulos que abarca, ya en tramos ("T03E01-E08"). Si
-    ni asi cabe en los 64 caracteres de un boton, se queda con la temporada; y
-    si tampoco, solo con la etiqueta. La ficha no usa esto: alli el boton es
-    la cabecera de la release (`formato.titular`).
+    Es el unico camino de la notificacion hacia la descarga: en una pelicula
+    captura la release entera y en una serie abre su submenu, asi que el texto
+    no tiene que explicar nada. Solo cuando el aviso trae varias releases —dos
+    ripeos anunciados el mismo dia— el boton dice cual pide: el servicio, los
+    capitulos y lo que distingue a esa release. Igual que antes, si ni asi cabe
+    en los 64 caracteres de un boton, se queda con la temporada y, si tampoco,
+    con la etiqueta sola.
     """
+    if not varias:
+        return "🔥 ¡Lo quiero!"
     etiqueta = _etiqueta_boton(release)
     servicio = _servicio(titulo)
     if not titulo.es_serie:
-        texto = f"➕ {servicio.titulo} · {etiqueta}"
+        texto = f"🔥 ¡Lo quiero! · {servicio.titulo} · {etiqueta}"
         total = int(getattr(release, "total", 1) or 1)
         if total > 1:
             texto += f" · {total} ficheros"
@@ -279,15 +364,18 @@ def _texto_boton(titulo, release) -> str:
     candidatos: list[str] = []
     rango = formato.episodios(release.capitulos) if release.capitulos else ""
     # un rango partido ("T07E01, T07E03-E31") ocupa media pantalla en el boton:
-    # ahi se queda la temporada, que el detalle ya esta en el texto de la ficha
+    # ahi se queda la temporada, que el detalle ya esta en el texto del aviso
     if rango and "," not in rango:
-        candidatos.append(f"➕ {servicio.titulo} · {rango} · {etiqueta}")
+        candidatos.append(
+            f"🔥 ¡Lo quiero! · {servicio.titulo} · {rango} · {etiqueta}")
     if temporada is not None:
         candidatos.append(
-            f"➕ {servicio.titulo} · T{int(temporada):02d} · {etiqueta}")
-    candidatos.append(f"➕ {servicio.titulo} · {etiqueta}")
+            f"🔥 ¡Lo quiero! · {servicio.titulo} · T{int(temporada):02d} · "
+            f"{etiqueta}")
+    candidatos.append(f"🔥 ¡Lo quiero! · {servicio.titulo} · {etiqueta}")
     return next((texto for texto in candidatos if len(texto) <= 64),
                 candidatos[-1][:64])
+
 
 
 def _datos_boton(titulo, release, grupo: bool = False, modo: str = "") -> str:
@@ -308,56 +396,87 @@ def _datos_boton(titulo, release, grupo: bool = False, modo: str = "") -> str:
     return f"r{marca}:{titulo.id}:{release.hash}"
 
 
-def _teclado(titulo, ficheros, total: int = 0) -> InlineKeyboardMarkup:
-    """Botones de un aviso: lo anunciado (con su ⋯), la ficha y la web.
+def _datos_volver(titulo, release, pagina: int, volver: str = "") -> str:
+    """`callback_data` de "‹ Volver": el submenu de esa release, en su pagina.
 
-    Lleva un boton por fichero anunciado (si el lote trae tres episodios
-    nuevos, los tres, cada uno con su hash) y el de la ficha completa, que es
-    donde se eligen las releases enteras. En una serie el boton pide el
-    capitulo anunciado y el `⋯` de al lado abre el submenu de su release; en
-    una pelicula el `➕` ya pide la release entera —lo anunciado es la
-    pelicula, no un fichero suelto— y el `⋯` queda para dejarla en Radarr sin
-    bajar nada.
+    La vuelta solo se pega cuando hay de donde volver —"aviso" si el submenu
+    salio de una notificacion—, para que el callback no acabe en ":" y siga
+    midiendo lo mismo de siempre.
+    """
+    datos = f"d:{titulo.id}:{release.hash}:{int(pagina or 0)}"
+    return f"{datos}:{volver}" if volver else datos
+
+
+def _anunciados(titulo, ficheros) -> list[tuple]:
+    """[(fichero, release)] de lo anunciado, una entrada por release.
+
+    Lo anunciado en un lote son ficheros sueltos —un capitulo nuevo, o los tres
+    de la semana— y la descarga se decide por release: en una serie, los tres
+    capitulos son el mismo boton (su submenu trae "ultimos" y "elegir
+    capitulo"); en una pelicula, dos ficheros de la misma release serian dos
+    botones para lo mismo. Los dos ripeos de una pelicula anunciados a la vez
+    siguen cada uno con el suyo, que no son la misma release.
+    """
+    por_hash: dict = {}
+    for release in _releases_de_la_ficha(titulo):
+        por_hash[release.hash] = release
+        for fichero in release.ficheros:
+            por_hash[fichero.hash] = release
+    anunciados: list[tuple] = []
+    vistas: set = set()
+    for fichero in ficheros:
+        release = por_hash.get(fichero.hash)
+        clave = release.hash if release is not None else fichero.hash
+        if clave in vistas:
+            continue
+        vistas.add(clave)
+        anunciados.append((fichero, release))
+    return anunciados
+
+
+def _teclado(titulo, ficheros, total: int = 0) -> InlineKeyboardMarkup:
+    """La notificacion de una novedad: pedirla, ver la ficha y abrir la web.
+
+    Un "🔥 ¡Lo quiero!" por release de la lista: el aviso le pasa solo la del
+    texto (si el lote trae dos calidades, la otra esta en "Ver ficha completa").
+    En una pelicula encarga la release entera —lo anunciado es la pelicula— y en
+    una serie abre su submenu de descargas, que es donde estan la release, los
+    ultimos capitulos y el alta en el *arr. En una pelicula, al lado va "⚙️
+    Otras opciones", que es ese mismo submenu (dejarla en Radarr sin bajar
+    nada). El texto solo dice cual se pide cuando la lista trae varias releases.
     """
     filas = []
     servicio = _servicio(titulo)
     if servicio.configurado:
-        anunciados: list = []  # [(fichero, release o None)]
-        if titulo.es_serie:
-            modo = ""
-            anunciados = [(fichero, None) for fichero in ficheros]
-        else:
-            # el `➕` de una pelicula encarga la release entera, asi que dos
-            # ficheros de la misma release serian dos botones para lo mismo: se
-            # queda uno. Los de releases distintas —dos ripeos anunciados a la
-            # vez— siguen cada uno con el suyo.
-            modo = "g"
-            vistas: set = set()
-            for fichero in ficheros:
-                release = _release_con(titulo, fichero.hash)
-                clave = release.hash if release is not None else fichero.hash
-                if clave in vistas:
-                    continue
-                vistas.add(clave)
-                anunciados.append((fichero, release))
+        anunciados = _anunciados(titulo, ficheros)
+        varias = len(anunciados) > 1
         for fichero, release in anunciados[:MAX_BOTONES_AVISO]:
-            filas.append([
-                InlineKeyboardButton(
-                    # la release sabe cuantos ficheros trae y el boton lo dice
-                    _texto_boton(titulo, release or fichero),
-                    callback_data=_datos_boton(titulo, fichero, modo=modo)),
-                InlineKeyboardButton("⋯", callback_data=f"d:{titulo.id}:{fichero.hash}"),
-            ])
+            submenu = f"d:{titulo.id}:{fichero.hash}"
+            # el "¡Lo quiero!" de una serie no encarga a ciegas: abre el
+            # submenu, que ya ofrece la release, los ultimos y el capitulo
+            datos = (submenu if titulo.es_serie
+                     else _datos_boton(titulo, fichero, modo="g"))
+            quiere = InlineKeyboardButton(
+                _texto_quiero(titulo, release or fichero, varias),
+                callback_data=datos)
+            if titulo.es_serie:
+                filas.append([quiere])
+            else:
+                filas.append([quiere,
+                              InlineKeyboardButton("⚙️ Otras opciones",
+                                                   callback_data=submenu)])
+
     if total == 1:
-        etiqueta = "📖 Ficha completa · 1 release"
+        etiqueta = f"{ICONO_FICHA} Ver ficha completa · 1 release"
     elif total > 1:
-        etiqueta = f"📖 Ficha completa · {total} releases"
+        etiqueta = f"{ICONO_FICHA} Ver ficha completa · {total} releases"
     else:
-        etiqueta = "📖 Ficha completa"
+        etiqueta = f"{ICONO_FICHA} Ver ficha completa"
     filas.append([InlineKeyboardButton(etiqueta[:64],
                                        callback_data=f"f:{titulo.id}")])
-    filas.append([InlineKeyboardButton("🔗 Ficha en Hispashare", url=titulo.enlace)])
+    filas.append([InlineKeyboardButton("🔗 Ver en Hispashare", url=titulo.enlace)])
     return InlineKeyboardMarkup(filas)
+
 
 
 def _distintivo(release, hueco: int) -> str:
@@ -380,7 +499,7 @@ def _distintivo(release, hueco: int) -> str:
 
 
 def _teclado_ficha(titulo, releases, pagina: int, paginas: int,
-                   volver: bool = False) -> InlineKeyboardMarkup:
+                   volver: str = "") -> InlineKeyboardMarkup:
     """Un boton por release de la pagina, la navegacion y el enlace a la web.
 
     `releases` son releases agrupadas: cada boton encarga la release entera
@@ -391,8 +510,9 @@ def _teclado_ficha(titulo, releases, pagina: int, paginas: int,
     calidad, o una ficha vieja con cuatro "HDrip" del mismo ripper), el boton
     añade lo que las separa —el tramo de capitulos o la temporada y, si no
     cabe, el tamaño—: si no, se pide a ciegas y acaba bajando el fichero de
-    127 KB. Con `volver`, la ficha se abrio desde una lista y ofrece deshacer
-    el camino.
+    127 KB. Con `volver`, la ficha devuelve el mensaje a lo que habia antes:
+    la notificacion de la novedad ("aviso") o la lista de /novedades o
+    /buscar ("lista").
     """
     filas = []
     servicio = _servicio(titulo)
@@ -422,15 +542,18 @@ def _teclado_ficha(titulo, releases, pagina: int, paginas: int,
                 "Siguiente ›", callback_data=f"f:{titulo.id}:{pagina + 1}"))
         filas.append(nav)
     if volver:
-        filas.append([InlineKeyboardButton("‹ Volver a la lista", callback_data="v")])
-    filas.append([InlineKeyboardButton("🔗 Ficha en Hispashare", url=titulo.enlace)])
+        texto = ("‹ Volver a la notificación" if volver == "aviso"
+                 else "‹ Volver a la lista")
+        filas.append([InlineKeyboardButton(texto, callback_data="v")])
+    filas.append([InlineKeyboardButton("🔗 Ver en Hispashare", url=titulo.enlace)])
     return InlineKeyboardMarkup(filas)
+
 
 
 def _release_con(titulo, hash_fichero: str):
     """La release de la ficha que contiene ese fichero (o None).
 
-    El `⋯` se pulsa desde un aviso (que anuncia un fichero suelto) y desde la
+    El menu se abre desde un aviso (que anuncia un fichero suelto) y desde la
     ficha (que ya pide la release entera): buscando por el hash del fichero
     valen las dos, y luego todo el submenu razona sobre la release. El hash de
     una release es el de su primer fichero (`Release.hash`), asi que tambien
@@ -489,21 +612,31 @@ def _texto_detalle(titulo, release) -> str:
                     "nada.</i>")
 
 
-def _teclado_detalle(titulo, release, pagina: int) -> InlineKeyboardMarkup:
-    """El submenu de una release: entera, ultimos, uno concreto o solo alta.
+def _teclado_detalle(titulo, release, pagina: int = 0,
+                     volver: str = "ficha") -> InlineKeyboardMarkup:
+    """El submenu de descargas de una release.
 
-    La captura entera y el alta de la serie completa preguntan antes cuando
-    son grandes (`q:` y `qt:`): un boton no deberia poner trescientos
-    capitulos en cola sin decir cuanto va a caer. Si la ficha no dice
-    temporada (un documental de una entrega, una pelicula), los dos altas
-    serian lo mismo y sale una sola.
+    Lo abre el "¡Lo quiero!" de una serie —y "⚙️ Otras opciones" en una
+    pelicula— y ofrece todo lo que se puede hacer con esa release: capturarla
+    entera, quedarse con los ultimos capitulos, elegir uno concreto, darla de
+    alta en su *arr sin bajar nada (esa temporada o la serie completa), abrir
+    la ficha completa o la web. La captura entera y el alta de la serie
+    completa preguntan antes cuando son grandes (`q:` y `qt:`): un boton no
+    deberia poner trescientos capitulos en cola sin decir cuanto va a caer. Si
+    la ficha no dice temporada (un documental de una entrega, una pelicula),
+    los dos altas serian lo mismo y sale una sola.
+
+    `volver` dice adonde lleva el ultimo boton: "aviso", a la notificacion que
+    abrio el submenu (se repinta en el mismo mensaje), y "ficha", a la ficha
+    (para los botones mandados antes de este menu).
     """
     filas = []
     total = len(release.ficheros)
     servicio = _servicio(titulo)
+    icono = "📺" if titulo.es_serie else "🎬"
     if servicio.configurado:
         if not titulo.es_serie:
-            etiqueta = "🎯 Capturar la película"
+            etiqueta = "🎯 Capturar la release"
         elif total > 1:
             etiqueta = f"🎯 Capturar la release ({total} ficheros)"
         else:
@@ -528,10 +661,11 @@ def _teclado_detalle(titulo, release, pagina: int) -> InlineKeyboardMarkup:
         temporada = _temporada_de_boton(titulo, release)
         if titulo.es_serie and temporada is not None:
             filas.append([InlineKeyboardButton(
-                f"➕ Añadir a {servicio.titulo} · T{int(temporada):02d} "
-                "en seguimiento"[:64],
+                f"{icono} Monitorizar T{int(temporada):02d} con "
+                f"{servicio.titulo}"[:64],
                 callback_data=_datos_boton(titulo, release, modo="a"))])
-            completa = f"➕ Añadir a {servicio.titulo} · serie completa"
+            completa = (f"{icono} Monitorizar la serie completa con "
+                        f"{servicio.titulo}")
             if len(titulo.temporadas) > AVISO_TEMPORADAS:
                 filas.append([InlineKeyboardButton(
                     completa[:64],
@@ -542,12 +676,19 @@ def _teclado_detalle(titulo, release, pagina: int) -> InlineKeyboardMarkup:
                     callback_data=_datos_boton(titulo, release, modo="t"))])
         else:
             filas.append([InlineKeyboardButton(
-                f"➕ Añadir a {servicio.titulo} · en seguimiento"[:64],
+                f"{icono} Monitorizar con {servicio.titulo}"[:64],
                 callback_data=_datos_boton(titulo, release, modo="t"))])
-    filas.append([InlineKeyboardButton("‹ Volver a la ficha",
+    filas.append([InlineKeyboardButton(f"{ICONO_FICHA} Ver ficha completa",
                                        callback_data=f"f:{titulo.id}:{pagina}")])
-    filas.append([InlineKeyboardButton("🔗 Ficha en Hispashare", url=titulo.enlace)])
+    filas.append([InlineKeyboardButton("🔗 Ver en Hispashare", url=titulo.enlace)])
+    if volver == "aviso":
+        filas.append([InlineKeyboardButton("↩️ Volver a la notificación",
+                                           callback_data="v")])
+    else:
+        filas.append([InlineKeyboardButton(
+            "‹ Volver a la ficha", callback_data=f"f:{titulo.id}:{pagina}")])
     return InlineKeyboardMarkup(filas)
+
 
 
 def _texto_capitulos(titulo, release, pagina: int, paginas: int) -> str:
@@ -561,13 +702,15 @@ def _texto_capitulos(titulo, release, pagina: int, paginas: int) -> str:
 
 
 def _teclado_capitulos(titulo, release, pagina_ficha: int,
-                       pagina: int) -> InlineKeyboardMarkup:
+                       pagina: int, volver: str = "") -> InlineKeyboardMarkup:
     """Rejilla de capitulos (dos por fila, doce por pagina) y su navegacion.
 
     Un boton por fichero, con el capitulo y su tamaño: pedir uno solo es la
     forma de no bajarse ocho capitulos para ver el primero. Con cientos de
     ficheros (una ficha real llega a 700) hay que paginar: Telegram corta en
-    100 botones y la lista deja de leerse mucho antes.
+    100 botones y la lista deja de leerse mucho antes. "‹ Volver" devuelve al
+    submenu de descargas y, si `volver` viene de un aviso ("aviso"), el
+    submenu que se repinta ofrece la vuelta a la notificacion.
     """
     ficheros = _capitulos_de(release)
     paginas = max(1, -(-len(ficheros) // CAPITULOS_PAGINA))
@@ -597,9 +740,10 @@ def _teclado_capitulos(titulo, release, pagina_ficha: int,
                                    f"{pagina_ficha}:{min(paginas - 1, pagina + 1)}"),
         ])
     filas.append([InlineKeyboardButton(
-        "‹ Volver",
-        callback_data=f"d:{titulo.id}:{release.hash}:{pagina_ficha}")])
+        "‹ Volver al submenú de descargas",
+        callback_data=_datos_volver(titulo, release, pagina_ficha, volver))])
     return InlineKeyboardMarkup(filas)
+
 
 
 def _texto_confirmar(titulo, release, serie_completa: bool) -> str:
@@ -618,8 +762,8 @@ def _texto_confirmar(titulo, release, serie_completa: bool) -> str:
     return texto + f"<i>{formato.linea_release(release)}</i>"
 
 
-def _teclado_confirmar(titulo, release, pagina: int,
-                       serie_completa: bool) -> InlineKeyboardMarkup:
+def _teclado_confirmar(titulo, release, pagina: int, serie_completa: bool,
+                       volver: str = "") -> InlineKeyboardMarkup:
     """Sí (repetido tal cual) o no (vuelta al submenu, sin cambiar nada)."""
     if serie_completa:
         si = InlineKeyboardButton(
@@ -630,8 +774,9 @@ def _teclado_confirmar(titulo, release, pagina: int,
             "🎯 Sí, encargarlos todos",
             callback_data=_datos_boton(titulo, release, modo="g"))
     no = InlineKeyboardButton(
-        "‹ No", callback_data=f"d:{titulo.id}:{release.hash}:{pagina}")
+        "‹ No", callback_data=_datos_volver(titulo, release, pagina, volver))
     return InlineKeyboardMarkup([[si], [no]])
+
 
 
 def _teclado_lista(titulos, maximo: int = 8) -> InlineKeyboardMarkup | None:
@@ -646,14 +791,18 @@ def _teclado_lista(titulos, maximo: int = 8) -> InlineKeyboardMarkup | None:
     return InlineKeyboardMarkup(filas) if filas else None
 
 
-async def _mandar(app, chat_id: int, titulo, texto: str, teclado) -> None:
-    """Manda la ficha como foto; si la portada falla, cae a mensaje de texto."""
+async def _mandar(app, chat_id: int, titulo, texto: str, teclado):
+    """Manda la ficha como foto; si la portada falla, cae a mensaje de texto.
+
+    Devuelve el mensaje mandado: su id es lo que engancha el "‹ Volver" de la
+    ficha y del submenu con el aviso del que salieron.
+    """
     if titulo.cover:
         try:
-            await app.bot.send_photo(chat_id=chat_id, photo=titulo.cover,
-                                     caption=texto, parse_mode=ParseMode.HTML,
-                                     reply_markup=teclado)
-            return
+            return await app.bot.send_photo(chat_id=chat_id, photo=titulo.cover,
+                                            caption=texto,
+                                            parse_mode=ParseMode.HTML,
+                                            reply_markup=teclado)
         except BadRequest as error:
             LOG.debug("Telegram no pudo bajar la portada de %s: %s",
                       titulo.id, error)
@@ -662,20 +811,27 @@ async def _mandar(app, chat_id: int, titulo, texto: str, teclado) -> None:
         if datos:
             flujo = io.BytesIO(datos)
             flujo.name = "cover.jpg"
-            await app.bot.send_photo(chat_id=chat_id, photo=flujo, caption=texto,
-                                     parse_mode=ParseMode.HTML, reply_markup=teclado)
-            return
+            return await app.bot.send_photo(chat_id=chat_id, photo=flujo,
+                                            caption=texto,
+                                            parse_mode=ParseMode.HTML,
+                                            reply_markup=teclado)
 
-    await app.bot.send_message(chat_id=chat_id, text=texto,
-                               parse_mode=ParseMode.HTML, reply_markup=teclado,
-                               disable_web_page_preview=True)
+    return await app.bot.send_message(chat_id=chat_id, text=texto,
+                                      parse_mode=ParseMode.HTML,
+                                      reply_markup=teclado,
+                                      disable_web_page_preview=True)
 
 
-async def _enviar_lote(app, lote: dict) -> int:
-    """Manda un aviso a cada chat suscrito, aplicando sus filtros."""
-    titulo = lote["titulo"]
-    cabecera = formato.etiqueta(lote["etiqueta"], lote["detalle"])
-    # lo que abrirá el boton "Ficha completa": las releases de la ficha tal
+
+async def _avisar(app, titulo, ficheros: list, cabecera: str,
+                  previo: str = "") -> int:
+    """Manda el aviso de una ficha a cada chat suscrito, con sus filtros.
+
+    `ficheros` son los del lote (lo que acaba de publicarse); `cabecera`, la
+    linea de la novedad; y `previo`, si viene, un mensaje corto delante de la
+    ficha (lo usa el reenvio del arranque).
+    """
+    # lo que abrirá el botón "🔵 Ver ficha completa": las releases de la ficha tal
     # cual, sin los filtros de cada chat (los filtros deciden si hay aviso, no
     # qué se puede elegir dentro de la ficha), ya agrupadas por bloque
     todas = _releases_de_la_ficha(titulo)
@@ -684,25 +840,40 @@ async def _enviar_lote(app, lote: dict) -> int:
     for chat in almacen.activos():
         # el texto cuenta la novedad del lote; el aviso se manda al chat solo
         # si algo de la ficha encaja con sus filtros
-        anunciadas = novedades.filtrar(titulo, lote["ficheros"], chat)
-        ficheros = novedades.filtrar(titulo, titulo.ficheros, chat)
-        if not ficheros:
+        anunciadas = novedades.filtrar(titulo, ficheros, chat)
+        aceptados = novedades.filtrar(titulo, titulo.ficheros, chat)
+        if not aceptados:
             continue
-        aceptadas = {fichero.hash for fichero in ficheros}
+        aceptadas = {fichero.hash for fichero in aceptados}
         destacada = next((fichero for fichero in anunciadas
                           if fichero.hash in aceptadas), None)
         if destacada is None:
             # la novedad no encaja en los filtros del chat: se enseña la mejor
             # release que sí encaje, como se hacia antes de separar las dos
-            destacada = ficheros[0]
-        # un boton por episodio anunciado que pase los filtros: si el lote trae
-        # T03E01..E03, se pueden pedir los tres (cada uno con su hash)
-        botones = ([fichero for fichero in anunciadas
-                    if fichero.hash in aceptadas] or [destacada])
+            destacada = aceptados[0]
+        # el aviso lleva un solo "🔥 ¡Lo quiero!": el de la release que cuenta el
+        # texto. Las otras calidades del lote (y el resto de la ficha) se piden
+        # desde "🔵 Ver ficha completa", que es donde estan todas
+        botones = [destacada]
+        if previo:
+            try:
+                await app.bot.send_message(chat_id=int(chat["chat_id"]),
+                                           text=previo,
+                                           parse_mode=ParseMode.HTML,
+                                           disable_web_page_preview=True)
+            except Forbidden:
+                almacen.guardar(chat["chat_id"], activo=0)
+                LOG.warning("el chat %s ha bloqueado el bot: avisos "
+                            "desactivados", chat["chat_id"])
+                continue
+            except TelegramError as error:
+                LOG.warning("no pude avisar al chat %s del reinicio: %s",
+                            chat["chat_id"], error)
         texto, _ = formato.ficha(titulo, [destacada], cabecera, total=len(todas))
         teclado = _teclado(titulo, botones, len(todas))
         try:
-            await _mandar(app, int(chat["chat_id"]), titulo, texto, teclado)
+            mensaje = await _mandar(app, int(chat["chat_id"]), titulo, texto,
+                                    teclado)
         except Forbidden:
             almacen.guardar(chat["chat_id"], activo=0)
             LOG.warning("el chat %s ha bloqueado el bot: avisos desactivados",
@@ -711,8 +882,24 @@ async def _enviar_lote(app, lote: dict) -> int:
         except TelegramError as error:
             LOG.warning("no pude avisar al chat %s: %s", chat["chat_id"], error)
             continue
+        # el mensaje recuerda de que ficha era: es lo que repinta su "‹ Volver"
+        # (tambien en la ficha reenviada al arrancar)
+        _recordar_vuelta(chat["chat_id"], getattr(mensaje, "message_id", 0),
+                         ("aviso", titulo.id,
+                          tuple(fichero.hash for fichero in botones)))
         enviados += 1
+
         await asyncio.sleep(ESPERA_ENVIO)
+    return enviados
+
+
+async def _enviar_lote(app, lote: dict) -> int:
+    """Manda un aviso y, si salio, lo apunta como el ultimo (para el reinicio)."""
+    titulo = lote["titulo"]
+    cabecera = formato.etiqueta(lote["etiqueta"], lote["detalle"])
+    enviados = await _avisar(app, titulo, lote["ficheros"], cabecera)
+    if enviados:
+        _recordar_ultimo(titulo, lote["ficheros"], cabecera)
     return enviados
 
 
@@ -1016,17 +1203,22 @@ def _leer_ficha(datos: str) -> tuple[int, int]:
     return int(partes[1]), max(0, pagina)
 
 
-def _leer_detalle(datos: str) -> tuple[int, str, int]:
-    """'d:123:hash' / 'd:123:hash:2' -> (title_id, hash, pagina de la ficha).
+def _leer_detalle(datos: str) -> tuple[int, str, int, str]:
+    """'d:123:hash[:2[:aviso]]' -> (title_id, hash, pagina de la ficha, vuelta).
 
     La pagina es la de la ficha desde la que se abrio el submenu, para volver
-    justo donde se estaba (el `⋯` del aviso no la trae y es la primera).
+    justo donde se estaba (el "¡Lo quiero!" del aviso no la trae y es la
+    primera). La vuelta llega desde la rejilla de capitulos, que tiene que
+    devolver el submenu tal y como estaba: con su "↩️ Volver a la
+    notificación" si el submenu salio de un aviso.
     """
     partes = (datos or "").split(":")
-    if len(partes) not in (3, 4) or partes[0] != "d":
+    if len(partes) not in (3, 4, 5) or partes[0] != "d":
         raise ValueError(f"callback desconocido: {datos!r}")
-    pagina = int(partes[3]) if len(partes) == 4 and partes[3] else 0
-    return int(partes[1]), partes[2].lower(), max(0, pagina)
+    pagina = int(partes[3]) if len(partes) > 3 and partes[3] else 0
+    vuelta = partes[4] if len(partes) > 4 else ""
+    return int(partes[1]), partes[2].lower(), max(0, pagina), vuelta
+
 
 
 def _leer_capitulos(datos: str) -> tuple[int, str, int, int]:
@@ -1124,22 +1316,59 @@ async def cb_ficha(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await consulta.answer()
     await _editar(consulta, texto,
                   _teclado_ficha(titulo, en_pagina, pagina, len(paginas),
-                                 volver=_clave_mensaje(consulta) in _LISTAS))
+                                 volver=_vuelta_de(consulta)))
 
 
-async def cb_lista(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Vuelve a la lista de /novedades o /buscar desde la ficha de un resultado.
+async def _volver_al_aviso(consulta, title_id: int, hashes) -> None:
+    """Repinta la notificacion de la novedad en el mensaje del boton.
 
-    La lista se guardo al mandarla, asi que se repinta donde estaba: sin pedir
-    nada a la API y sin mandar el mensaje al final de la conversacion.
+    El aviso se reconstruye con la ficha y con los ficheros que anuncio —el
+    texto de `formato.ficha` y su "¡Lo quiero!"—, asi que volver de la ficha o
+    del submenu de descargas devuelve el mensaje a como llego: sin mandar nada
+    nuevo ni saltar al final de la conversacion.
+    """
+    titulo, error = await _ficha_de(title_id)
+    if titulo is None:
+        await consulta.answer(error or "No encuentro esa ficha.", show_alert=True)
+        return
+    anunciados = set(hashes or ())
+    vistos: set = set()
+    ficheros: list = []
+    for fichero in titulo.ficheros:
+        if fichero.hash in anunciados and fichero.hash not in vistos:
+            vistos.add(fichero.hash)
+            ficheros.append(fichero)
+    if not ficheros:
+        await consulta.answer(
+            "La ficha ya no tiene esos ficheros; pide /novedades.",
+            show_alert=True)
+        return
+    releases = _releases_de_la_ficha(titulo)
+    texto, _ = formato.ficha(titulo, ficheros, _CABECERAS.get(title_id, ""),
+                             total=len(releases))
+    await consulta.answer()
+    await _editar(consulta, texto, _teclado(titulo, ficheros, len(releases)))
+
+
+async def cb_volver(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """El boton "‹ Volver": repinta lo que ocupaba el mensaje antes de navegar.
+
+    Si el mensaje era una notificacion, vuelve el aviso tal y como llego; si
+    era /novedades o /buscar, la lista. La vista guardada se anoto al mandar
+    el mensaje, asi que se repinta donde estaba: sin pedir nada a la API y sin
+    mandar el mensaje al final de la conversacion.
     """
     consulta = update.callback_query
     if consulta is None:
         return
+    vuelta = _VOLVER.get(_clave_mensaje(consulta))
+    if vuelta and vuelta[0] == "aviso":
+        await _volver_al_aviso(consulta, vuelta[1], vuelta[2])
+        return
     guardada = _LISTAS.get(_clave_mensaje(consulta))
     if guardada is None:
-        await consulta.answer("Esa lista ya no está en memoria; pide /novedades.",
-                              show_alert=True)
+        await consulta.answer("Ese mensaje ya no tiene vuelta atrás; pide "
+                              "/novedades.", show_alert=True)
         return
     titulos, cabecera = guardada
     trozos = formato.trocear(formato.resumen(titulos, cabecera))
@@ -1150,17 +1379,19 @@ async def cb_lista(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _editar(consulta, texto, _teclado_lista(titulos))
 
 
-async def cb_detalle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """El submenu de una release: entera, ultimos, uno concreto o solo el alta.
 
-    Se abre con el `⋯` del aviso y con el de la ficha, y reescribe el mismo
-    mensaje: elegir no manda nada nuevo ni pierde el punto de lectura.
+async def cb_detalle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """El submenu de descargas de una release.
+
+    Lo abre el "¡Lo quiero!" de un aviso de serie y "⚙️ Otras opciones" en una
+    pelicula, y reescribe el mismo mensaje: elegir no manda nada nuevo ni
+    pierde el punto de lectura, y ↩️ Volver devuelve la notificacion.
     """
     consulta = update.callback_query
     if consulta is None:
         return
     try:
-        title_id, hash_fichero, pagina = _leer_detalle(consulta.data)
+        title_id, hash_fichero, pagina, vuelta = _leer_detalle(consulta.data)
     except ValueError:
         await consulta.answer("Ese botón ya no vale; pide /novedades otra vez.",
                               show_alert=True)
@@ -1176,7 +1407,11 @@ async def cb_detalle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     await consulta.answer()
     await _editar(consulta, _texto_detalle(titulo, release),
-                  _teclado_detalle(titulo, release, pagina))
+                  _teclado_detalle(titulo, release, pagina,
+                                   volver=vuelta or _vuelta_de(consulta)
+                                   or "ficha"))
+
+
 
 
 async def cb_capitulos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1204,7 +1439,9 @@ async def cb_capitulos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     pagina = max(0, min(pagina, paginas - 1))
     await consulta.answer()
     await _editar(consulta, _texto_capitulos(titulo, release, pagina, paginas),
-                  _teclado_capitulos(titulo, release, pagina_ficha, pagina))
+                  _teclado_capitulos(titulo, release, pagina_ficha, pagina,
+                                     volver=_vuelta_de(consulta)))
+
 
 
 async def cb_confirmar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1230,7 +1467,8 @@ async def cb_confirmar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     completa = tipo == "qt"             # serie entera, no la release
     await consulta.answer()
     await _editar(consulta, _texto_confirmar(titulo, release, completa),
-                  _teclado_confirmar(titulo, release, pagina, completa))
+                  _teclado_confirmar(titulo, release, pagina, completa,
+                                     volver=_vuelta_de(consulta)))
 
 
 async def cb_anadir(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1304,8 +1542,8 @@ async def cb_anadir(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     extras = ([(fichero.hash, fichero.elink) for fichero in ficheros[1:]]
               or None)
     # el que manda es el que va primero: con `u` no es el del boton (se salta
-    # los que ya estan) y con `g` puede haber pulsado el `⋯` de un capitulo
-    # cualquiera, no el primero de la release
+    # los que ya estan) y con `g` puede haber pedido la release desde el menu
+    # de un capitulo cualquiera, no el primero de la release
     primero = principal.hash if principal is not None else hash_fichero
     if accion == "s":
         texto = await asyncio.to_thread(
@@ -1346,11 +1584,11 @@ def _preview(cuantos: int = 5, sin_html: bool = False) -> int:
             continue
         clave, detalle = novedades.clasificar(titulo, anunciadas,
                                               novedades.SIN_ANTECEDENTES)
-        # el orden de los botones, igual que en _enviar_lote: lo anunciado
-        # delante (un boton por episodio nuevo) y el contador de releases
+        # igual que el aviso: un solo "¡Lo quiero!", el de la release del texto
+        # (las otras calidades del lote se piden desde "Ver ficha completa")
         todas = _releases_de_la_ficha(titulo)
         texto, _ = formato.ficha(
-            titulo, anunciadas, formato.etiqueta(clave, detalle),
+            titulo, [anunciadas[0]], formato.etiqueta(clave, detalle),
             total=len(todas))
         print("=" * 72)
         print(f"Ficha #{titulo.id} · tipo {titulo.tipo} · IMDb {titulo.imdb_id or '—'}")
@@ -1358,7 +1596,7 @@ def _preview(cuantos: int = 5, sin_html: bool = False) -> int:
         print("-" * 72)
         print(formato.plano(texto) if sin_html else texto)
         print("-" * 72)
-        teclado = _teclado(titulo, anunciadas, len(todas))
+        teclado = _teclado(titulo, [anunciadas[0]], len(todas))
         for fila in teclado.inline_keyboard:
             print("   ".join(f"[{boton.text}]" for boton in fila))
         print()
@@ -1436,8 +1674,59 @@ def _rellenar() -> int:
     return 0
 
 
+async def _saludo_arranque(app, resumen: str = "") -> bool:
+    """Reenvia el ultimo aviso al arrancar: asi se ven los botones nuevos.
+
+    Es lo que hace util reiniciar tras tocar los textos o los botones: no hay
+    que esperar a la siguiente novedad. Devuelve True si mando algo; entonces
+    no hace falta el aviso de "conectado" (seria un mensaje de mas en el mismo
+    chat). Con AVISO_REINICIO=0, sin aviso apuntado o si la ficha ya cambio,
+    no manda nada.
+    """
+    if not AVISO_REINICIO:
+        return False
+    datos = _ultimo_aviso()
+    if not datos:
+        LOG.info("sin ultimo aviso apuntado: no hay ficha que reenviar")
+        return False
+    anterior = almacen.leer_estado("ultimo_reenvio")
+    if anterior and REINICIO_ESPERA:
+        try:
+            cuando = datetime.fromisoformat(anterior)
+        except ValueError:
+            cuando = None
+        if cuando is not None and cuando.tzinfo is not None:
+            if datetime.now(timezone.utc) - cuando < timedelta(
+                    minutes=REINICIO_ESPERA):
+                LOG.info("no reenvio la ultima ficha: ya se hizo el %s", anterior)
+                return False
+    titulo, error = await _ficha_de(int(datos["titulo"]))
+    if titulo is None:
+        LOG.warning("no pude reenviar la ultima ficha al arrancar: %s", error)
+        return False
+    hashes = set(datos.get("ficheros") or ())
+    ficheros = [fichero for fichero in titulo.ficheros if fichero.hash in hashes]
+    if not ficheros:
+        # la web quito esos ficheros: reenviar la ficha entera fingiria una
+        # novedad que ya no existe
+        LOG.info("la ficha %s ya no tiene los ficheros del ultimo aviso",
+                 titulo.id)
+        return False
+    previo = ("🔁 <b>Bot reiniciado</b> con los cambios aplicados.\n"
+              "Te reenvío la última ficha para que veas los botones nuevos.")
+    if resumen:
+        previo += f"\n{resumen}"
+    enviados = await _avisar(app, titulo, ficheros,
+                             str(datos.get("cabecera") or ""), previo=previo)
+    if enviados:
+        almacen.fijar_estado("ultimo_reenvio", almacen.ahora())
+        LOG.info("reenviada la ultima ficha (%s) al arrancar: %s aviso(s)",
+                 titulo.id, enviados)
+    return enviados > 0
+
+
 async def _arranque(app: Application) -> None:
-    """post_init: menu de comandos y una linea de log con el resumen."""
+    """post_init: menu de comandos, resumen en el log y ultima ficha reenviada."""
     try:
         await app.bot.set_my_commands([
             BotCommand("novedades", "últimas novedades de Hispashare"),
@@ -1455,8 +1744,16 @@ async def _arranque(app: Application) -> None:
     LOG.info("bot arriba: %s chat(s), %s con avisos · sondeo cada %s min · "
              "%s página(s)", chats, activos, POLL_MINUTOS, PAGINAS)
 
+    reenviado = False
+    try:
+        reenviado = await _saludo_arranque(
+            app, f"{chats} chat(s) en la base, {activos} con avisos · "
+                 f"sondeo cada {POLL_MINUTOS} min.")
+    except Exception:                                   # noqa: BLE001
+        LOG.exception("el reenvio de la ultima ficha fallo")
+
     aviso = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
-    if aviso:
+    if aviso and not reenviado:
         try:
             await app.bot.send_message(
                 chat_id=int(aviso),
@@ -1551,10 +1848,10 @@ def main(argv=None) -> int:
     aplicacion.add_handler(CommandHandler("baja", cmd_baja))
     aplicacion.add_handler(CommandHandler("estado", cmd_estado))
     aplicacion.add_handler(CommandHandler("sondear", cmd_sondear))
-    # primero los botones con pattern (ficha, lista, submenu, capitulos y
+    # primero los botones con pattern (ficha, volver, submenu, capitulos y
     # confirmaciones) y al final el de añadir, que recibe todo lo demas
     aplicacion.add_handler(CallbackQueryHandler(cb_ficha, pattern=r"^f:"))
-    aplicacion.add_handler(CallbackQueryHandler(cb_lista, pattern=r"^v$"))
+    aplicacion.add_handler(CallbackQueryHandler(cb_volver, pattern=r"^v$"))
     aplicacion.add_handler(CallbackQueryHandler(cb_detalle, pattern=r"^d:"))
     aplicacion.add_handler(CallbackQueryHandler(cb_capitulos, pattern=r"^p:"))
     aplicacion.add_handler(CallbackQueryHandler(cb_confirmar, pattern=r"^(q|qt):"))

@@ -3,7 +3,8 @@
 Bot de Telegram que vigila **hispashare.org** y avisa, solo de lo nuevo, con una
 ficha lista para leer: portada, título y año, director, tipo con la nota de
 IMDb, géneros y cada release (fuente + resolución, códecs, idiomas, ripper y
-tamaño). Debajo de la portada, un botón para **añadir a Radarr** o **a Sonarr**.
+tamaño). Debajo de la portada, un botón para **pedir la novedad** a Radarr o a
+Sonarr —con su menú de descargas al lado— y, más abajo, la ficha completa.
 
 Está pensado para convivir con `mularr` y su indexer usando **el mismo token**
 de la API de Hispashare, así que el consumo de cupo está ajustado al mínimo: una
@@ -27,12 +28,14 @@ pasada normal cuesta **una sola petición**.
 4. Cada chat aplica sus filtros (`/filtrar`): tipos, resolución mínima, tamaño
    máximo por fichero y audio en castellano/latino.
 5. El aviso se manda como `send_photo` con el pie recortado a 1024 caracteres y
-   con **un botón por fichero anunciado** (si salen tres episodios de golpe, los
-   tres), cada uno con un `⋯` al lado que abre el submenú de su release (ver
-   *El submenú `⋯`*). En una película el botón `➕` encarga ya la release entera.
-   El histórico y la sinopsis se abren con el botón **📖 Ficha completa**, que
-   reescribe el mismo mensaje: Telegram no sabe saltar a un mensaje, pero así
-   tampoco hace falta (ver *Navegar por las fichas*).
+   con **un único botón `🔥 ¡Lo quiero!`**: el de la release que cuenta el texto
+   (la que hace saltar el aviso), aunque el lote traiga dos calidades del mismo
+   día. Las demás releases del lote se piden desde **🔵 Ver ficha completa**. En
+   una película el botón encarga ya la release entera y al lado va **⚙️ Otras
+   opciones**, el mismo menú. El histórico y la sinopsis se abren con **🔵 Ver
+   ficha completa**, que reescribe el mismo mensaje: Telegram no sabe saltar a un
+   mensaje, pero así tampoco hace falta (ver *Navegar por las fichas*). **↩️
+   Volver** devuelve el aviso tal y como llegó.
 
 **Primera vez.** Con la base vacía no tiene sentido escupir medio catálogo: se
 siembra en silencio y solo se avisan los `SEMILLA_NOTIFICAR` títulos más nuevos
@@ -45,6 +48,14 @@ borras la base, la siguiente pasada vuelve a sembrar en silencio.
 **La base se pone al día sola.** Si ya tenías una base de antes, al arrancar su
 tabla de ficheros se renombra al nombre actual (`ficheros`), con índices y datos:
 el catálogo ya visto se conserva y no se repiten avisos.
+
+**Reiniciar también sirve para ver los cambios.** El último aviso enviado se
+apunta en la base (`ultimo_aviso`) y, al arrancar, se reenvía a los chats con
+avisos precedido de un «🔁 Bot reiniciado»: los textos y botones nuevos se ven
+sin esperar a la siguiente novedad. `AVISO_REINICIO=0` lo desactiva y
+`AVISO_REINICIO_MIN` (10 por defecto) evita repetirlo si el bot se reinicia en
+bucle. La ficha se pide a la API (una petición) solo si no está en la caché de
+la memoria, que tras un reinicio siempre está vacía.
 
 ---
 
@@ -79,6 +90,8 @@ diagnóstico y arranca el bot.
 | `SEMILLA_NOTIFICAR` | Avisos de muestra en el primer arranque. |
 | `HISPASHARE_ESPERA` | Segundos mínimos entre peticiones seguidas a la API. |
 | `HISPASHARE_CACHE_MIN` | Minutos que se recuerda una ficha abierta (10; `0` = sin caché). |
+| `AVISO_REINICIO` | `1` = al arrancar reenvía el último aviso, para ver los botones nuevos. |
+| `AVISO_REINICIO_MIN` | Minutos mínimos entre reenvíos de arranque (10; `0` = siempre). |
 | `RADARR_URL` / `RADARR_API_KEY` | Sin clave, el botón de Radarr no sale. |
 | `RADARR_PERFIL` / `RADARR_ROOT` | Perfil de calidad y carpeta raíz del alta. |
 | `SONARR_URL` / `SONARR_API_KEY` | Igual para series. |
@@ -134,15 +147,14 @@ estaba.
   temporada (`T01`, `T02`…), que es lo que distingue una docuserie —«Maraton
   Man»— de un documental de una sola entrega. Radarr no conoce las series: si
   se equivoca el destino, el alta falla en el *arr aunque el botón parezca bueno.
-- **Aviso.** Trae un botón por fichero anunciado (`➕ Radarr` /
-  `➕ Sonarr · T03E02 · …`): si salen tres episodios de golpe, se pueden pedir
-  los tres. En una serie el `➕` pide ese capítulo; en una película pide la
-  release entera, que es lo que se anuncia (si trae varios ficheros lo dice en
-  el botón, y se anuncia con uno solo). Cada uno lleva al lado un **`⋯`**
-  que abre el submenú de su release (ver *El submenú `⋯`*). Después, el de
-  **📖 Ficha completa · N releases** y, siempre el último, **🔗 Ficha en
-  Hispashare**.
-- **Ficha completa.** Datos de la ficha, sinopsis recortada y **todas** las
+- **Aviso.** Trae **un único botón `🔥 ¡Lo quiero!`**, el de la release que
+  cuenta el texto (la que hace saltar el aviso), aunque el lote traiga dos
+  calidades del mismo día: la otra se pide desde **🔵 Ver ficha completa**. En
+  una serie abre su menú de descargas; en una película encarga la release entera
+  (si trae varios ficheros lo dice el menú) y al lado lleva **⚙️ Otras
+  opciones**. Después, el de **🔵 Ver ficha completa · N releases** y, siempre el
+  último, **🔗 Ver en Hispashare**.
+- **🔵 Ver ficha completa.** Datos de la ficha, sinopsis recortada y **todas** las
   releases, cada una en un bloque esquemático: la cabecera en negrita (release,
   resolución, códecs y ripper) y, debajo, una línea con los capítulos en tramos
   (`T03E01-E08`), los ficheros y el tamaño, otra con los audios y otra con los
@@ -159,8 +171,9 @@ reciente) primero, así que la release del aviso es el primer botón de la ficha
 El botón de la ficha lleva la cabecera de su release —calidad, códecs y ripper
 (`WEB-DL 1080p · x264 / EAC3 · by Bryan_122`)— porque una ficha puede tener dos
 releases con la misma calidad; si aun así coincidieran, el botón añade el
-tamaño. En el aviso el botón sí dice el servicio y los capítulos
-(`➕ Sonarr · T03E02 · …`), que es lo que se anuncia allí.
+tamaño. En el aviso el botón es **`🔥 ¡Lo quiero!`** y solo dice el servicio y
+los capítulos cuando el lote anuncia varias releases y hay que distinguirlas
+(`🔥 ¡Lo quiero! · Sonarr · T03 · …`).
 
 La API **no tiene `/titles/{id}`** (responde 404) y los parámetros que no conoce
 los ignora devolviendo la última página: la ficha suelta se pide por
@@ -195,17 +208,17 @@ temporada puesta en seguimiento, release rechazada con el motivo…
 
 ---
 
-## El submenú `⋯`
+## El menú de descargas
 
-En una serie el botón `➕` pide el capítulo que anuncia el aviso; en una película
-pide ya la release entera. El `⋯` de al lado abre el submenú de **su release**,
-que es lo que de verdad se decide: una temporada son ocho capítulos, no uno.
+El botón `🔥 ¡Lo quiero!` de una serie y `⚙️ Otras opciones` de una película
+abren **el mismo menú**, el de su release, que es lo que de verdad se decide:
+una temporada son ocho capítulos, no uno.
 
-- **🎯 Capturar la release (N ficheros)** / **🎯 Capturar la película.** Encarga
-  todos los ficheros de la release con una sola alta y una sola consulta de
-  releases. Es lo mismo que hace el `➕` de un aviso de película, y sirve para
-  pulsarlo desde la ficha. Si trae más de cuatro ficheros o pasa de 10 GB
-  pregunta antes.
+- **🎯 Capturar la release.** En una serie dice cuántos ficheros trae (`N
+  ficheros`). Encarga todos los ficheros de la release con una sola alta y una
+  sola consulta de releases. En una película es lo mismo que hace el `🔥` del
+  aviso, y sirve para pulsarlo desde la ficha. Si trae más de cuatro ficheros o
+  pasa de 10 GB pregunta antes.
 - **🆕 Últimos N capítulos.** Los `ULTIMOS_CAPITULOS` más recientes (temporada y
   capítulo más altos primero), uno por capítulo: si la release trae el REPACK y
   el original del mismo episodio, se queda el que va delante. Los que Sonarr ya
@@ -213,16 +226,58 @@ que es lo que de verdad se decide: una temporada son ocho capítulos, no uno.
 - **📺 Elegir capítulo.** Rejilla de dos botones por fila, doce por página, con
   `‹ n/m ›` para moverse; cada botón encarga ese fichero y nada más. Los
   capítulos van por temporada y número, no por fecha de publicación.
-- **➕ Añadir a Sonarr · T03 en seguimiento.** Da de alta la temporada y sus
-  capítulos sin encargar nada: irá bajando lo que se anuncie.
-- **➕ Añadir a Sonarr · serie completa.** Igual, pero todas las temporadas. Si
-  la ficha trae más de tres, pregunta antes: un botón no debería meter cientos
-  de capítulos en seguimiento sin decirlo.
+- **📺 Monitorizar T03 con Sonarr** (en una película, **🎬 Monitorizar con
+  Radarr**). Da de alta la temporada y sus capítulos sin encargar nada: irá
+  bajando lo que se anuncie.
+- **📺 Monitorizar la serie completa con Sonarr.** Igual, pero todas las
+  temporadas. Si la ficha trae más de tres, pregunta antes: un botón no debería
+  meter cientos de capítulos en seguimiento sin decirlo.
 
-`‹ Volver a la ficha` repinta la ficha en el mismo mensaje, sin pedir nada a la
+**↩️ Volver a la notificación** (o **‹ Volver a la ficha** si el menú se abrió
+desde la ficha) repinta lo anterior en el mismo mensaje, sin pedir nada a la
 API. Los callbacks llevan `r|s` (Radarr/Sonarr), una letra de modo —`g` release
 entera, `u` últimos, `a` temporada, `t` serie completa— y el hash del fichero;
-los botones que ya están mandados (`r:`, `rg:`) se siguen entendiendo igual.
+los botones que ya están mandados (`r:`, `rg:`, `s:`) se siguen entendiendo
+igual.
+
+---
+
+## Los comentarios de la web (no se leen)
+
+La API del token **no expone los comentarios**. Su `/openapi.json` —público,
+200 sin credenciales— declara solo tres rutas: `/health`, `/titles` y
+`/titles/imdb/{imdb_id}`. Los dos esquemas de respuesta, `TitleSummary` y
+`Release`, no traen ningún campo de comentarios, y `/comments`,
+`/titles/{id}/comments` y compañía responden 404. Tampoco hay un
+`include=comments`: `/titles` solo acepta `q`, `sort_by`, `sort_order` y
+`cursor`.
+
+La web sí los tiene, pero por un AJAX suyo, encontrado en `inc/hs.js`
+(`CommentsShow`):
+
+```text
+GET https://www.hispashare.org/ajax/comments_show.php?title_id=483&all=1
+```
+
+- **Sin sesión.** Responde 200 con la misma sesión `curl_cffi` del bot, sin
+  cookies ni credenciales.
+- **Sin cupo.** No lleva `Authorization` ni devuelve `ratelimit-*`, así que no
+  gasta las 250 peticiones/hora del token: es tráfico a la web.
+- **Todo de golpe.** `all=1` devuelve todos los comentarios en un HTML (Pulp
+  Fiction: 14 en 22 KB); `all=0`, solo el primero y el botón «Mostrar todos».
+  No pagina.
+- `title_id` es el `id` de `/titles`. Vienen por fecha descendente, con autor
+  (y su gravatar), fecha `(dd/mm/aaaa)`, votos `+N` y el texto con `<br />`,
+  `<b>` y `<a>`. Son planos: no hay respuestas anidadas.
+- Una ficha sin comentarios dice «No hay comentarios» y trae un comentario
+  plantilla del *Administrador* con `COMMENT_-1`, que no es de nadie.
+
+**El bot no los lee, y no es un olvido:** es HTML de una maquetación que no
+está documentada ni prometida —si cambia, deja de funcionar sin avisar—; y el
+texto es de usuarios, así que habría que limpiarlo y escaparlo antes de
+mandarlo a Telegram. Si algún día se integra, el sitio natural es un botón de
+la ficha; y como en el pie de una foto solo caben 1024 caracteres, iría en un
+mensaje aparte, paginado y con los comentarios recortados.
 
 ---
 
@@ -248,9 +303,9 @@ directorio: cada uno calcula la raíz del proyecto desde su propia ruta.
 | Script | Qué cubre |
 | --- | --- |
 | `prueba_callbacks.py` | `cb_ficha` y `cb_anadir`, paginación de la ficha y que todo `callback_data` cabe en 64 bytes. |
-| `prueba_entregas.py` | Agrupación de ficheros en releases y el texto de la ficha. |
+| `prueba_entregas.py` | Agrupación de ficheros en releases, el texto de la ficha y el reenvío del último aviso al arrancar. |
 | `prueba_serie.py` | `Titulo.es_serie`: Radarr o Sonarr, temporada del alta y anotación del añadido. |
-| `prueba_capturar.py` | El submenú `⋯`: release entera, últimos N, elegir capítulo, solo alta, el `➕` de película y la ayuda. |
+| `prueba_capturar.py` | El menú de descargas: release entera, últimos N, elegir capítulo, solo alta, el `🔥` del aviso y la ayuda. |
 
 ---
 

@@ -16,7 +16,7 @@ de lectura del chat):
   nuevos o que release) y **solo la release anunciada**, en tres o cuatro
   lineas: release con tamaño y ripper, codecs, audios y subtitulos (y los
   episodios, si es una serie). El historico no se escribe: se abre con el
-  boton "Ficha completa"; y
+  boton "🔵 Ver ficha completa"; y
 * la **ficha**, que añade la sinopsis y **todas** las releases, paginadas y
   esquemáticas —cabecera en negrita, capítulos y tamaño, audios y subtítulos
   con su bandera y fecha, y un botón con esa misma cabecera por release—,
@@ -340,7 +340,7 @@ def ficha(titulo, ficheros, cabecera: str, total: int = 0) -> tuple[str, list]:
     lo anunciado (`RELEASES_EN_EL_PIE`). El historico no se escribe, pero si se
     ofrece: `total` son las releases de la ficha y lo unico que hace es
     engordar el "+N releases más" del pie, porque ahora se abren con el boton
-    "Ficha completa". Asi el texto cuenta lo que acaba de publicarse aunque el
+    "🔵 Ver ficha completa". Asi el texto cuenta lo que acaba de publicarse aunque el
     catalogo tenga calidades mejores de hace meses.
     """
     texto = _cabecera(titulo)
@@ -522,37 +522,42 @@ def ayuda() -> str:
         "/filtrar max 8 — tamaño máximo por fichero en GB, o <code>off</code>\n"
         "/filtrar audio es — solo ficheros con castellano o latino\n"
         "/filtrar off — quitar todos los filtros\n\n"
-        "El botón <b>➕ Añadir</b> da de alta la ficha en su *arr con el perfil y "
-        "la carpeta configurados y descarga la release exacta del aviso: mularr "
-        "publica cada fichero eD2K como el magnet <code>btih=sha1(hash)</code>, y "
-        "si su índice todavía no la tiene, el bot se la manda igualmente con "
-        "<code>/release/push</code>. En una película ese mismo botón encarga la "
-        "release entera —todos sus ficheros, si trae más de uno—; en una serie "
-        "pide el capítulo anunciado.\n\n"
+        "El botón <b>🔥 ¡Lo quiero!</b> de una novedad la manda a su *arr con "
+        "el perfil y la carpeta configurados y descarga la release exacta del "
+        "aviso: mularr publica cada fichero eD2K como el magnet "
+        "<code>btih=sha1(hash)</code>, y si su índice todavía no la tiene, el "
+        "bot se la manda igualmente con <code>/release/push</code>. En una "
+        "película encarga la release entera —todos sus ficheros, si trae más "
+        "de uno—; en una serie abre su menú de descargas.\n\n"
+        "<b>La notificación</b>\n"
+        "<b>🔥 ¡Lo quiero!</b> y, en una película, <b>⚙️ Otras opciones</b> al "
+        "lado (el mismo menú de descargas, para dejarla en Radarr sin bajar "
+        "nada). Debajo, <b>🔵 Ver ficha completa</b> —la ficha con todas sus "
+        "releases— y <b>🔗 Ver en Hispashare</b>, que abre la web.\n\n"
+        "<b>El menú de descargas</b>\n"
+        "Se abre con <b>🔥 ¡Lo quiero!</b> en una serie y con <b>⚙️ Otras "
+        "opciones</b> en una película, reescribiendo el mismo mensaje: "
+        "<b>🎯 Capturar la release</b> —todos sus ficheros de una vez—, "
+        "<b>🆕 Últimos</b> —uno por capítulo, saltando los que Sonarr ya "
+        "tiene—, <b>📺 Elegir capítulo</b>, <b>📺 Monitorizar</b> esa temporada "
+        "o la serie completa con Sonarr (<b>🎬 Monitorizar</b> en una "
+        "película: alta sin bajar nada), la ficha completa, la web y "
+        "<b>↩️ Volver a la notificación</b>, que devuelve el aviso tal y como "
+        "llegó. Si lo que se pide es mucho —más de cuatro ficheros, más de "
+        "10 GB o una serie de más de tres temporadas— pregunta antes.\n\n"
         "<b>Navegar por una ficha</b>\n"
-        "El aviso solo ofrece los botones de lo anunciado —un <b>➕</b> por "
-        "fichero y su <b>⋯</b>—. <b>📖 Ficha completa</b> abre la ficha entera "
-        "—sinopsis y todas las releases, cada "
-        "una con su cabecera en negrita y un botón que se llama igual— "
-        "reescribiendo el mismo mensaje, así que no se pierde el punto "
-        "de lectura. Se pasa de página con <code>‹ 1/3 ›</code> y el último botón "
-        "<b>🔗 Ficha en Hispashare</b> abre la web. En /novedades y /buscar, cada "
-        "resultado lleva su botón para abrir la ficha igual (y desde ahí, "
-        "<b>‹ Volver a la lista</b> devuelve el índice al mismo sitio).\n\n"
-        "<b>El botón ⋯</b>\n"
-        "Cada <b>➕</b> del aviso lleva un <b>⋯</b> al lado que abre el submenú "
-        "de su release. En una serie: capturarla entera, quedarse con los "
-        "últimos capítulos (uno por capítulo, saltando los que Sonarr ya "
-        "tiene), elegir uno concreto o dejarla en Sonarr sin bajar nada, esa "
-        "temporada o la serie completa. En una película el ➕ ya captura la "
-        "release, así que el ⋯ está para dejarla en Radarr sin descargar. Si lo "
-        "que se pide es mucho —más de cuatro ficheros, más de 10 GB o una serie "
-        "de más de tres temporadas— pregunta antes de encargarlo.\n\n"
+        "<b>🔵 Ver ficha completa</b> abre la ficha entera —sinopsis y todas "
+        "las releases, cada una con su cabecera en negrita y un botón que se "
+        "llama igual— reescribiendo el mismo mensaje, así que no se pierde el "
+        "punto de lectura. Se pasa de página con <code>‹ 1/3 ›</code>, el "
+        "último botón abre la web y <b>‹ Volver</b> devuelve al aviso o a la "
+        "lista de donde se salió. En /novedades y /buscar, cada resultado "
+        "lleva su botón para abrir la ficha igual.\n\n"
         "Una <b>release</b> es un bloque de hispashare: misma calidad, mismos "
         "codecs y mismo ripper. Su botón encarga la release entera —los ocho "
-        "capítulos de la temporada, no uno por botón—; en el aviso, en cambio, "
-        "cada episodio nuevo lleva su propio botón para pedir solo lo que acaba "
-        "de salir."
+        "capítulos de la temporada, no uno por botón— y en la notificación hay "
+        "un solo <b>🔥 ¡Lo quiero!</b> por release, aunque el lote anuncie tres "
+        "episodios."
     )
 
 

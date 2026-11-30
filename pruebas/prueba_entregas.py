@@ -119,19 +119,25 @@ revisar(kb.inline_keyboard[-1][0].url == serie.enlace, "la web sigue al final")
 print("\n3b) Un rango partido no se mete en el boton: se queda la temporada")
 partida = hispashare.releases([fichero(1, 7, 1), fichero(2, 7, 3),
                                fichero(3, 7, 4)])[0]
-texto_partido = bot._texto_boton(serie, partida)
+texto_partido = bot._texto_quiero(serie, partida, varias=True)
 revisar(formato.episodios(partida.capitulos) == "T07E01, T07E03-E04",
         f"tramos reales: {formato.episodios(partida.capitulos)}")
-revisar(texto_partido == "➕ Sonarr · T07 · WEB-DL 1080p x265 · LWTL",
+revisar(texto_partido == "🔥 ¡Lo quiero! · Sonarr · T07 · WEB-DL 1080p x265 · LWTL",
         f"boton corto: {texto_partido!r}")
 
-print("\n4) Aviso: un boton por episodio nuevo, no por release")
+print("\n4) _teclado agrupa por release; el aviso le pasa solo la del texto")
 anunciadas = [f for f in serie.ficheros if f.temporada == 3 and f.video == "x265"][:3]
 aviso = bot._teclado(serie, anunciadas, len(ordenadas))
 textos = [b.text for fila in aviso.inline_keyboard for b in fila]
-revisar(sum(1 for t in textos if t.startswith("➕")) == 3,
-        f"tres botones de episodio: {textos}")
-revisar("📖 Ficha completa · 4 releases" in textos, "y el de la ficha completa")
+quiere = [t for t in textos if t.startswith("🔥")]
+grupos = {release.hash if release else fichero.hash
+          for fichero, release in bot._anunciados(serie, anunciadas)}
+revisar(len(quiere) == len(grupos),
+        f"un boton por release ({len(quiere)} botones para {len(anunciadas)} "
+        f"episodios): {textos}")
+revisar(len(quiere) < len(anunciadas),
+        f"los capitulos de la misma release comparten boton: {quiere}")
+revisar("🔵 Ver ficha completa · 4 releases" in textos, "y el de la ficha completa")
 
 
 
@@ -163,6 +169,23 @@ class FalsoUpdate:
     def __init__(self, consulta):
         self.callback_query = consulta
         self.effective_message = consulta.message
+
+
+class FalsaApp:
+    """Application de mentira: el bot apunta lo que manda, con su teclado."""
+
+    def __init__(self):
+        self.bot = self
+        self.enviados = []
+
+    async def send_message(self, chat_id, text, reply_markup=None, **kwargs):
+        self.enviados.append((chat_id, text, reply_markup))
+        return types.SimpleNamespace(message_id=len(self.enviados))
+
+    async def send_photo(self, chat_id, photo, caption=None,
+                         reply_markup=None, **kwargs):
+        self.enviados.append((chat_id, caption, reply_markup))
+        return types.SimpleNamespace(message_id=len(self.enviados))
 
 
 async def quinta_prueba():
@@ -199,7 +222,100 @@ async def quinta_prueba():
         bot.almacen.anotar_anadido = original_anotar
 
 
+async def sexta_prueba():
+    print("\n6) Último aviso: se apunta al enviarlo y se reenvía al arrancar")
+    estado = {}
+    originales = (bot.almacen.activos, bot.almacen.guardar,
+                  bot.almacen.leer_estado, bot.almacen.fijar_estado,
+                  bot._ficha_de, bot.ESPERA_ENVIO, bot.AVISO_REINICIO)
+    bot.almacen.activos = lambda: [{"chat_id": 5, "nombre": "yo",
+                                    "tipos": "movie,series,documentary",
+                                    "resolucion_min": "", "max_gb": 0,
+                                    "audio_es": 0, "activo": 1}]
+    bot.almacen.guardar = lambda chat_id, **campos: {}
+    bot.almacen.leer_estado = lambda clave, defecto=None: estado.get(clave, defecto)
+    bot.almacen.fijar_estado = (lambda clave, valor:
+                                estado.__setitem__(clave, str(valor)))
+    bot.ESPERA_ENVIO = 0.0
+    try:
+        anunciado = lwtl3.ficheros[0]
+        lote = {"titulo": serie, "etiqueta": "episodio", "detalle": "T03E01",
+                "ficheros": [anunciado]}
+        enviados = await bot._enviar_lote(FalsaApp(), lote)
+        revisar(enviados == 1, f"el aviso normal sale ({enviados} envío(s))")
+        guardado = bot._ultimo_aviso()
+        revisar(guardado is not None and guardado["titulo"] == serie.id,
+                f"queda apuntada la ficha: {guardado}")
+        revisar(guardado is not None
+                and guardado["ficheros"] == [anunciado.hash],
+                "solo los ficheros del lote, no la ficha entera")
+        revisar(guardado is not None and "T03E01" in guardado["cabecera"],
+                f"con la línea de la novedad: {guardado['cabecera']!r}")
+
+        async def ficha_de(title_id):
+            return serie, ""
+
+        bot._ficha_de = ficha_de
+        app = FalsaApp()
+        reenviado = await bot._saludo_arranque(app, "2 chat(s) con avisos.")
+        revisar(reenviado, "al arrancar reenvía la última ficha")
+        revisar(len(app.enviados) == 2,
+                f"dos mensajes: el aviso y la ficha ({len(app.enviados)})")
+        if len(app.enviados) == 2:
+            (_, previo, _), (_, texto, teclado) = app.enviados
+            revisar("Bot reiniciado" in previo and "2 chat(s)" in previo,
+                    f"el primero avisa del reinicio: {previo!r}")
+            revisar("Nuevos episodios" in texto,
+                    "el segundo es la ficha reenviada, con su novedad")
+            botones = [b.text for fila in teclado.inline_keyboard for b in fila]
+            revisar(any(t.startswith("🔵 Ver ficha completa") for t in botones),
+                    f"y lleva los botones nuevos: {botones}")
+        revisar(bool(estado.get("ultimo_reenvio")),
+                f"apunta la hora del reenvío: {estado.get('ultimo_reenvio')}")
+
+        # un lote con dos calidades del mismo día: el aviso ofrece un solo
+        # "¡Lo quiero!", el de la release que cuenta el texto; la otra se pide
+        # desde "🔵 Ver ficha completa"
+        releases = bot._releases_de_la_ficha(serie)
+        primera, segunda = releases[0], releases[1]
+        lote_doble = [primera.ficheros[0], segunda.ficheros[0]]
+        app_doble = FalsaApp()
+        enviados = await bot._avisar(app_doble, serie, lote_doble,
+                                     "♻️ Nueva release")
+        revisar(enviados == 1, f"el aviso de dos calidades sale ({enviados})")
+        _, _, teclado_doble = app_doble.enviados[-1]
+        fuegos = [b for fila in teclado_doble.inline_keyboard for b in fila
+                  if b.text.startswith("🔥")]
+        revisar(len(fuegos) == 1,
+                f"un solo 🔥 en el aviso, no uno por calidad: "
+                f"{[b.text for b in fuegos]}")
+        revisar(fuegos and
+                fuegos[0].callback_data.rsplit(":", 1)[-1] == lote_doble[0].hash,
+                f"y es el de la release del texto: {fuegos[0].callback_data!r}")
+        revisar(any(t.startswith("🔵 Ver ficha completa") for t in
+                    [b.text for fila in teclado_doble.inline_keyboard
+                     for b in fila]),
+                "la otra calidad queda en Ver ficha completa")
+
+        otra = FalsaApp()
+        repetido = await bot._saludo_arranque(otra)
+        revisar(not repetido and not otra.enviados,
+                "un segundo arranque seguido no repite la ficha")
+
+        bot.AVISO_REINICIO = False
+        estado.pop("ultimo_reenvio", None)
+        tercera = FalsaApp()
+        revisar(not await bot._saludo_arranque(tercera) and not tercera.enviados,
+                "con AVISO_REINICIO=0 no reenvía nada")
+    finally:
+        (bot.almacen.activos, bot.almacen.guardar,
+         bot.almacen.leer_estado,
+         bot.almacen.fijar_estado) = originales[:4]
+        bot._ficha_de, bot.ESPERA_ENVIO, bot.AVISO_REINICIO = originales[4:]
+
+
 asyncio.run(quinta_prueba())
+asyncio.run(sexta_prueba())
 print()
 if fallos:
     print(f"FALLOS ({len(fallos)}):")

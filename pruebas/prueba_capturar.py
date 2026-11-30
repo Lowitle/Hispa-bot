@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Prueba del submenu de una release: ⋯, ultimos, elegir capitulo y solo alta.
+"""Prueba del menu de descargas de una release: ultimos, elegir capitulo y solo alta.
 
-Comprueba los cuatro caminos que abre el boton `⋯` sin tocar la API ni el
+Comprueba los caminos que abre el boton `🔥 ¡Lo quiero!` sin tocar la API ni el
 *arr: las fichas se construyen a mano y `anadir_serie`, `anadir_pelicula` y
 `ya_tengo` se sustituyen por dobles que apuntan lo que reciben.
 """
@@ -162,22 +162,26 @@ textos = [texto for texto, _ in botones(teclado)]
 print(f"   orden de la release T3: {[f.episodios for f in r3.ficheros]}")
 for esperado in ("🎯 Capturar la release (8 ficheros)", "🆕 Últimos 3 capítulos",
                  "📺 Elegir capítulo",
-                 "➕ Añadir a Sonarr · T03 en seguimiento",
-                 "➕ Añadir a Sonarr · serie completa",
-                 "‹ Volver a la ficha", "🔗 Ficha en Hispashare"):
+                 "📺 Monitorizar T03 con Sonarr",
+                 "📺 Monitorizar la serie completa con Sonarr",
+                 "‹ Volver a la ficha", "🔗 Ver en Hispashare"):
     revisar(esperado in textos, f"esta '{esperado}'")
 revisar(callback_de(teclado, "🎯").startswith("q:"),
         f"capturar 8 ficheros pregunta antes: {callback_de(teclado, '🎯')}")
 revisar(callback_de(teclado, "🆕") == f"su:{serie.id}:{r3.hash}:3",
         f"ultimos = 'su:' con la temporada: {callback_de(teclado, '🆕')}")
-revisar(callback_de(teclado, "📺") == f"p:{serie.id}:{r3.hash}:0:0",
-        f"elegir capitulo = 'p:' con la pagina de la ficha: {callback_de(teclado, '📺')}")
-revisar(callback_de(teclado, "➕ Añadir a Sonarr · T03")
+revisar(callback_de(teclado, "📺 Elegir capítulo")
+        == f"p:{serie.id}:{r3.hash}:0:0",
+        f"elegir capitulo = 'p:' con la pagina de la ficha: "
+        f"{callback_de(teclado, '📺 Elegir capítulo')}")
+revisar(callback_de(teclado, "📺 Monitorizar T03")
         == f"sa:{serie.id}:{r3.hash}:3",
-        f"la temporada en seguimiento = 'sa:': {callback_de(teclado, '➕ Añadir a Sonarr · T03')}")
-revisar(callback_de(teclado, "➕ Añadir a Sonarr · serie")
+        f"la temporada en seguimiento = 'sa:': "
+        f"{callback_de(teclado, '📺 Monitorizar T03')}")
+revisar(callback_de(teclado, "📺 Monitorizar la serie")
         == f"st:{serie.id}:{r3.hash}:3",
-        f"3 temporadas es poco: 'st:' directo: {callback_de(teclado, '➕ Añadir a Sonarr · serie')}")
+        f"3 temporadas es poco: 'st:' directo: "
+        f"{callback_de(teclado, '📺 Monitorizar la serie')}")
 revisar(all(len(datos) <= 64 for _, datos in botones(teclado) if ":" in datos),
         "todos los callbacks caben en 64 bytes")
 
@@ -186,9 +190,10 @@ larga = ficha(temporadas=5, por_temporada=8, title_id=902,
               nombre="Serie larga (Temporadas 1-5)")
 bot._recordar(larga, "🎞️ Nuevos episodios: T05E01")
 teclado_larga = bot._teclado_detalle(larga, release_de(larga, 5), 0)
-revisar(callback_de(teclado_larga, "➕ Añadir a Sonarr · serie").startswith("qt:"),
+revisar(callback_de(teclado_larga,
+                    "📺 Monitorizar la serie").startswith("qt:"),
         "5 temporadas: pregunta antes "
-        f"({callback_de(teclado_larga, '➕ Añadir a Sonarr · serie')})")
+        f"({callback_de(teclado_larga, '📺 Monitorizar la serie')})")
 
 print("\n3) Una pelicula: capturarla o dejarla en seguimiento, sin capitulos")
 peli = pelicula()
@@ -196,33 +201,35 @@ bot._recordar(peli, "🎬 Película de prueba (2024)")
 r_peli = bot._releases_de_la_ficha(peli)[0]
 teclado_peli = bot._teclado_detalle(peli, r_peli, 0)
 textos_peli = [texto for texto, _ in botones(teclado_peli)]
-revisar("🎯 Capturar la película" in textos_peli, f"capturar: {textos_peli}")
+revisar("🎯 Capturar la release" in textos_peli, f"capturar: {textos_peli}")
 revisar(callback_de(teclado_peli, "🎯") == f"rg:{peli.id}:{r_peli.hash}",
         f"un solo fichero: encarga directo: {callback_de(teclado_peli, '🎯')}")
-revisar("➕ Añadir a Radarr · en seguimiento" in textos_peli,
+revisar("🎬 Monitorizar con Radarr" in textos_peli,
         "el alta en Radarr sin descargar")
-revisar(callback_de(teclado_peli, "➕") == f"rt:{peli.id}:{r_peli.hash}",
-        f"alta = 'rt:': {callback_de(teclado_peli, '➕')}")
+revisar(callback_de(teclado_peli, "🎬") == f"rt:{peli.id}:{r_peli.hash}",
+        f"alta = 'rt:': {callback_de(teclado_peli, '🎬')}")
 revisar(not any(texto.startswith(("🆕", "📺")) for texto in textos_peli),
         "nada de ultimos ni de elegir capitulo en una pelicula")
 
-print("\n3b) En una pelicula el ➕ del aviso captura la release; en una serie, no")
+print("\n3b) En una pelicula el 🔥 del aviso captura la release; en una serie, abre el menu")
 aviso_peli = bot._teclado(peli, list(peli.ficheros))
 datos_peli = [datos for texto, datos in botones(aviso_peli)
-              if texto.startswith("➕")]
+              if texto.startswith("🔥")]
 revisar(datos_peli and all(d.startswith("rg:") for d in datos_peli),
-        f"el ➕ de Radarr pide la release entera: {datos_peli}")
-aviso_serie = bot._teclado(serie, [r3.ficheros[0]], len(bot._releases_de_la_ficha(serie)))
+        f"el 🔥 de Radarr pide la release entera: {datos_peli}")
+aviso_serie = bot._teclado(serie, [r3.ficheros[0]],
+                           len(bot._releases_de_la_ficha(serie)))
 datos_serie = [datos for texto, datos in botones(aviso_serie)
-               if texto.startswith("➕")]
-revisar(datos_serie and all(d.startswith("s:") for d in datos_serie),
-        f"el ➕ de Sonarr sigue pidiendo el capitulo: {datos_serie}")
+               if texto.startswith("🔥")]
+revisar(datos_serie == [f"d:{serie.id}:{r3.ficheros[0].hash}"],
+        f"el 🔥 de Sonarr abre el submenu: {datos_serie}")
 doble_aviso = pelicula_doble()
 aviso_doble = bot._teclado(doble_aviso, list(doble_aviso.ficheros))
 filas_doble = [b for fila in aviso_doble.inline_keyboard for b in fila
-               if b.text.startswith("➕")]
-revisar(len(filas_doble) == 1 and "2 ficheros" in filas_doble[0].text,
-        f"dos ficheros de la misma release: un solo ➕ ({[b.text for b in filas_doble]})")
+               if b.text.startswith("🔥")]
+revisar(len(filas_doble) == 1,
+        f"dos ficheros de la misma release: un solo 🔥 "
+        f"({[b.text for b in filas_doble]})")
 
 print("\n3c) Con 'rg:' en una pelicula se encargan los dos ficheros de la release")
 doble = pelicula_doble()
@@ -444,10 +451,14 @@ async def pruebas_de_manos():
             "del 3x01 se queda el REPACK, no el original")
 
 
-    print("\n12) La ayuda cuenta el submenu y cabe en un mensaje")
+    print("\n12) La ayuda cuenta los botones nuevos y cabe en un mensaje")
     ayuda = bot.formato.ayuda()
-    revisar("⋯" in ayuda, "la ayuda menciona el boton ⋯")
-    revisar("⋯" in bot.formato.plano(ayuda), "y se lee tambien sin HTML")
+    for esperado in ("🔥 ¡Lo quiero!", "⚙️ Otras opciones", "El menú de descargas",
+                     "🎯 Capturar la release", "🔵 Ver ficha completa",
+                     "↩️ Volver a la notificación"):
+        revisar(esperado in ayuda, f"la ayuda menciona '{esperado}'")
+    revisar("⋯" not in ayuda, "y ya no habla del boton ⋯")
+    revisar("⋯" not in bot.formato.plano(ayuda), "ni al leerla sin HTML")
     revisar(len(ayuda) <= bot.formato.LIMITE_TEXTO,
             f"cabe en un mensaje: {len(ayuda)} caracteres")
 
