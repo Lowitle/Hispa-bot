@@ -213,6 +213,42 @@ def _no_reconoce(decision: dict) -> bool:
                for motivo in decision.get("rejections") or [])
 
 
+def _traducir(texto: str) -> str:
+    """Un rechazo del *arr, en corto y en castellano (o vacio si no se sabe)."""
+    for patron, traduccion in MOTIVOS:
+        encontrado = re.search(patron, str(texto), flags=re.IGNORECASE)
+        if encontrado:
+            try:
+                return traduccion.format(**encontrado.groupdict())
+            except (KeyError, IndexError):
+                return traduccion
+    return ""
+
+
+def _rescates_de_ficha(fichas, anyo=None, elink: str = "",
+                       episodio: str = "") -> list[str]:
+    """Titulos de rescate, uno por cada nombre con el que el *arr ve la ficha.
+
+    Radarr y Sonarr casan la release empujada con la biblioteca por el titulo:
+    el principal, el original y los alternativos. El de `/lookup` no vale, que
+    puede venir en otro idioma que el de la ficha ya dada de alta y no casar
+    nunca ("Unable to match to existing movie in Library"). Por eso se prueban
+    todos los que trae la propia ficha.
+    """
+    titulos: list[str] = []
+    for ficha in fichas:
+        if not ficha:
+            continue
+        titulos.append(ficha.get("title"))
+        titulos.append(ficha.get("originalTitle"))
+        for alternativo in ficha.get("alternativeTitles") or []:
+            titulos.append(alternativo.get("title")
+                           if isinstance(alternativo, dict) else alternativo)
+    vistos = dict.fromkeys(str(titulo or "").strip() for titulo in titulos)
+    return [titulo_rescate(titulo, anyo, elink, episodio)
+            for titulo in vistos if titulo]
+
+
 def _fecha_arr(fecha=None) -> str:
     """Fecha ISO 8601 en UTC: el `publishDate` que pide /release/push."""
     if isinstance(fecha, datetime):
@@ -360,7 +396,7 @@ class Servicio:
         return self._indexer or None
 
     def empujar(self, hash_fichero: str, elink: str, fecha=None,
-                titulo: str = "", rescate: str = "") -> dict:
+                titulo: str = "", rescates=()) -> dict:
         """Manda al *arr una release que mularr aun no anuncia.
 
         Se fabrica el mismo magnet que publicaria su feed y se manda a
@@ -372,10 +408,13 @@ class Servicio:
         anuncia y el que ya conocen los perfiles (formatos personalizados
         incluidos). Si el *arr contesta que no sabe leerlo ("unable to parse",
         "unknown quality", "unable to match"), se reintenta con el titulo
-        limpio de `titulo_release()` y, si hace falta, con `rescate`: el
-        nombre de la ficha con su año y su calidad, que `titulo_rescate()`
-        compone. Se para en la primera decision que no sea un "no lo
-        reconozco": si el perfil la rechaza, ningun titulo lo arregla.
+        limpio de `titulo_release()` y con los de `rescates`: el nombre de la
+        ficha con su año y su calidad, que compone `_rescates_de_ficha()` (uno
+        por cada titulo con el que el *arr conoce la ficha, que es por donde
+        busca). Se para en la primera decision que no sea un "no lo
+        reconozco": si el perfil la rechaza, ningun titulo lo arregla. Un 400
+        ("Unable to parse") tampoco corta la cascada: ese titulo no hay quien
+        lo lea, pero el siguiente puede valer.
         """
         enlace = magnet(elink, hash_fichero)
         if not enlace:
@@ -397,14 +436,22 @@ class Servicio:
             cuerpo["indexer"] = indexer["name"]
         candidatos = [candidato for candidato in dict.fromkeys(
             (titulo, _nombre_fichero(elink),
-             titulo_release(elink, hash_fichero), rescate))
+             titulo_release(elink, hash_fichero), *rescates))
             if candidato and candidato.strip()]
         decision: dict = {}
+        ultimo_error: ErrorArr | None = None
         for candidato in candidatos or [hash_fichero]:
             cuerpo["title"] = candidato
-            decision = self._push(cuerpo)
+            try:
+                decision = self._push(cuerpo)
+            except ErrorArr as error:       # 400: ese nombre no hay quien lo lea
+                ultimo_error = error
+                continue
+            ultimo_error = None
             if not _no_reconoce(decision):
                 break
+        if ultimo_error is not None and not decision:
+            raise ultimo_error
         return decision
 
     def _push(self, cuerpo: dict) -> dict:
@@ -630,32 +677,31 @@ def _motivos(release: dict) -> str:
         if not motivo:
             continue
         texto = str(motivo)
-        for patron, traduccion in MOTIVOS:
-            encontrado = re.search(patron, texto, flags=re.IGNORECASE)
-            if encontrado:
-                try:
-                    frase = traduccion.format(**encontrado.groupdict())
-                except (KeyError, IndexError):
-                    frase = traduccion
-                if frase not in motivos:
-                    motivos.append(frase)
-                break
-        else:
-            motivos.append(texto[:120])
+        frase = _traducir(texto) or texto[:120]
+        if frase not in motivos:
+            motivos.append(frase)
     return esc("; ".join(motivos[:3])) or "sin permisos en el perfil"
 
 
+def _motivo_de_error(error: Exception) -> str:
+    """Un fallo del *arr, traducido si es uno de los que se conocen."""
+    from formato import esc
+
+    texto = str(error)
+    return esc(_traducir(texto) or texto)
+
+
 def _en_cola(servicio: Servicio, releases, pendientes,
-             rescate: str = "") -> list[str]:
+             rescates=()) -> list[str]:
     """Encarga en el *arr los ficheros pedidos y cuenta lo que ha pasado.
 
     `pendientes` es [(hash, elink)] en el orden que se quieren, porque una
     release de hispashare puede ser los ocho capitulos de una temporada. Cada
     fichero se busca primero en lo que ya ve el *arr (el guid lleva el hash
     eD2K) y, si mularr todavia no lo anuncia, se le empuja el magnet del elink.
-    `rescate` es el titulo de `titulo_rescate()` para cuando el *arr se atasca
-    con el nombre que publica mularr (aunque ya lo tenga en su indice, si no
-    lo sabe leer no hay nada que coger: hay que empujarlo con otro nombre).
+    `rescates` son los titulos de `_rescates_de_ficha()` para cuando el *arr se
+    atasca con el nombre que publica mularr (aunque ya lo tenga en su indice, si
+    no lo sabe leer no hay nada que coger: hay que empujarlo con otro nombre).
     Devuelve las lineas del mensaje (vacio si no habia nada que encargar).
     """
     from formato import esc
@@ -685,9 +731,9 @@ def _en_cola(servicio: Servicio, releases, pendientes,
                 rechazos.append(_motivos(objetivo))
             continue
         try:
-            decision = servicio.empujar(hash_fichero, elink, rescate=rescate)
+            decision = servicio.empujar(hash_fichero, elink, rescates=rescates)
         except ErrorArr as error:
-            rechazos.append(esc(str(error)))
+            rechazos.append(_motivo_de_error(error))
             continue
         if decision.get("approved"):
             encargados.append(_nombre_release(decision) or _nombre_fichero(elink))
@@ -815,13 +861,14 @@ def anadir_pelicula(imdb_id: str, hash_fichero: str = "", elink: str = "",
         return "\n".join(lineas)
 
     ficha_id = pelicula.get("id") or encontrada.get("id")
-    rescate = titulo_rescate(encontrada.get("title"), encontrada.get("year"),
-                             elink)
+    rescates = _rescates_de_ficha(
+        (pelicula, encontrada),
+        pelicula.get("year") or encontrada.get("year"), elink)
     try:
         if cazar:
             lineas_lote = _en_cola(RADARR, RADARR.releases(ficha_id),
                                    [(hash_fichero, elink)] + list(extras or []),
-                                   rescate=rescate)
+                                   rescates=rescates)
             if lineas_lote:
                 lineas.extend(lineas_lote)
                 if any(linea.startswith("🎯") for linea in lineas_lote):
@@ -913,13 +960,14 @@ def anadir_serie(imdb_id: str, hash_fichero: str = "", temporada: int | None = N
         return "\n".join(lineas)
 
     ficha_id = serie.get("id") or encontrada.get("id")
-    rescate = titulo_rescate(encontrada.get("title"), encontrada.get("year"),
-                             elink, _episodio_del_nombre(elink))
+    rescates = _rescates_de_ficha(
+        (serie, encontrada), serie.get("year") or encontrada.get("year"), elink,
+        _episodio_del_nombre(elink))
     try:
         if cazar:
             lineas_lote = _en_cola(
                 SONARR, SONARR.releases(ficha_id, temporada),
-                [(hash_fichero, elink)] + list(extras or []), rescate=rescate)
+                [(hash_fichero, elink)] + list(extras or []), rescates=rescates)
             if lineas_lote:
                 lineas.extend(lineas_lote)
                 if any(linea.startswith("🎯") for linea in lineas_lote):

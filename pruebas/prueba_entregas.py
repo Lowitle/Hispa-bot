@@ -372,11 +372,14 @@ def septima_prueba():
 
         def _push(self, cuerpo):
             self.titulos.append(cuerpo["title"])
-            return self.respuestas.pop(0)
+            respuesta = self.respuestas.pop(0)
+            if isinstance(respuesta, Exception):
+                raise respuesta        # el 400 de "Unable to parse"
+            return respuesta
 
     falso = ArFalso([{"rejections": ["Unable to parse release"]},
                      {"approved": True, "title": "rescate"}])
-    decision = falso.empujar("b" * 32, elink, rescate=rescate)
+    decision = falso.empujar("b" * 32, elink, rescates=[rescate])
     revisar(decision.get("approved"), "la cascada acaba encargando la release")
     revisar(len(falso.titulos) == 2,
             f"dos intentos: el del fichero y su versión limpia ({falso.titulos})")
@@ -386,14 +389,42 @@ def septima_prueba():
     falso = ArFalso([{"rejections": ["Unable to parse release"]},
                      {"rejections": ["Unknown Quality"]},
                      {"approved": True}])
-    falso.empujar("b" * 32, elink, rescate=rescate)
+    falso.empujar("b" * 32, elink, rescates=[rescate])
     revisar(falso.titulos[-1] == rescate,
             f"y si tampoco, prueba el de la ficha: {falso.titulos}")
 
     falso = ArFalso([{"rejections": ["WEBDL-2160p is not wanted in profile"]}])
-    falso.empujar("b" * 32, elink, rescate=rescate)
+    falso.empujar("b" * 32, elink, rescates=[rescate])
     revisar(len(falso.titulos) == 1,
             "si el perfil la rechaza no se insiste con más nombres")
+
+    # un 400 ("Unable to parse") no corta la cascada: ese nombre no hay quien
+    # lo lea, pero el de la ficha sí
+    falso = ArFalso([arr.ErrorArr("Radarr: Unable to parse"),
+                     {"approved": True, "title": "Hellboy 2024"}])
+    decision = falso.empujar("b" * 32, elink, rescates=["Hellboy.2024.720p"])
+    revisar(decision.get("approved") and len(falso.titulos) == 2,
+            f"tras un 400 se sigue probando: {falso.titulos}")
+
+    # y si no hay ningún título que valga, el mensaje es el del *arr
+    class ArQueFalla(arr.Servicio):
+        nombre = "radarr"
+
+        def indexer_torznab(self):
+            return None
+
+        def _push(self, cuerpo):
+            raise arr.ErrorArr("Radarr: Unable to parse")
+
+    try:
+        ArQueFalla().empujar("b" * 32, elink, rescates=[])
+        revisar(False, "sin ningún título que valga tenía que fallar")
+    except arr.ErrorArr as error:
+        revisar("Unable to parse" in str(error),
+                f"se cuenta el 400 tal cual: {error}")
+    revisar(arr._motivo_de_error(arr.ErrorArr("Radarr: Unable to parse"))
+            == "no sabe leer el nombre del fichero",
+            "y ese 400 se le cuenta al usuario en castellano")
 
     # 4. _en_cola: una release que el *arr tiene en el índice pero no sabe
     # leer no se coge (daría el mismo rechazo): se empuja con el rescate
@@ -408,15 +439,16 @@ def septima_prueba():
             self.cogidas.append(release.get("title"))
 
         def empujar(self, hash_fichero, elink, fecha=None, titulo="",
-                    rescate=""):
-            self.empujes.append(rescate)
-            return {"approved": True, "title": rescate}
+                    rescates=()):
+            self.empujes.append(list(rescates))
+            return {"approved": True, "title": list(rescates)[-1]}
 
     ilegible = [{"guid": "b" * 32, "title": "Terminator.Génesis.(Spanish)",
                  "rejected": True, "rejections": ["Unable to parse release"]}]
     cola = ColaFalsa()
-    lineas = arr._en_cola(cola, ilegible, [("b" * 32, elink)], rescate=rescate)
-    revisar(not cola.cogidas and cola.empujes == [rescate],
+    lineas = arr._en_cola(cola, ilegible, [("b" * 32, elink)],
+                          rescates=[rescate])
+    revisar(not cola.cogidas and cola.empujes == [[rescate]],
             f"no se coge la ilegible y se empuja el rescate: {cola.empujes}")
     revisar(any(linea.startswith("🎯") for linea in lineas),
             f"y el mensaje dice que la está bajando: {lineas}")
@@ -426,7 +458,8 @@ def septima_prueba():
                "rejected": True,
                "rejections": ["WEBDL-2160p is not wanted in profile"]}]
     cola = ColaFalsa()
-    lineas = arr._en_cola(cola, perfil, [("b" * 32, elink)], rescate=rescate)
+    lineas = arr._en_cola(cola, perfil, [("b" * 32, elink)],
+                          rescates=[rescate])
     revisar(not cola.cogidas and not cola.empujes,
             "el rechazo del perfil no se reintenta a lo tonto")
     revisar(any("WEBDL-2160p" in linea for linea in lineas),
@@ -436,11 +469,43 @@ def septima_prueba():
     buena = [{"guid": "b" * 32, "title": "Terminator.5.Genesis.BDrip.1080p",
               "rejected": False, "rejections": []}]
     cola = ColaFalsa()
-    lineas = arr._en_cola(cola, buena, [("b" * 32, elink)], rescate=rescate)
+    lineas = arr._en_cola(cola, buena, [("b" * 32, elink)], rescates=[rescate])
     revisar(cola.cogidas == [buena[0]["title"]] and not cola.empujes,
             f"la que el *arr ve bien se coge tal cual: {cola.cogidas}")
     revisar(any("BDrip" in linea for linea in lineas),
             f"con su nombre en el mensaje: {lineas}")
+
+    # 5. el rescate se compone con TODOS los títulos con los que el *arr ve la
+    # ficha (el principal, el original y los alternativos), no con el del
+    # lookup: si se da de alta en un idioma y luego cambia, el push no casa y
+    # contesta "Unknown Movie. Unable to match to existing movie in Library"
+    elink_bdrip = ("ed2k://|file|Hellboy.El.hombre.retorcido.(2024)."
+                   "(Spanish.English.Subs).BDRip.1080p.x264-EAC3.by.xusman."
+                   "(nocturniap2p).mkv|2433248067|" + "1" * 32 + "|/")
+    rescates = arr._rescates_de_ficha(
+        ({"title": "Hellboy: El hombre retorcido",
+          "originalTitle": "Hellboy: The Crooked Man",
+          "alternativeTitles": [{"title": "Hellboy: El hombre retorcido"},
+                                {"title": "Hellboy y el hombre torcido"}]},
+         {"title": "Hellboy: The Crooked Man"}),
+        2024, elink_bdrip)
+    revisar(rescates[0] == "Hellboy.El.hombre.retorcido.2024.BluRay.1080p",
+            f"primero el título de la ficha: {rescates}")
+    revisar("Hellboy.The.Crooked.Man.2024.BluRay.1080p" in rescates,
+            f"también el original, que es por donde busca Radarr: {rescates}")
+    revisar("Hellboy.y.el.hombre.torcido.2024.BluRay.1080p" in rescates,
+            f"y los alternativos: {rescates}")
+    revisar(len(rescates) == len(set(rescates)),
+            f"sin repetir ninguno: {rescates}")
+    revisar(arr._rescates_de_ficha(
+        ({"title": "Serie X", "originalTitle": "Series X"},), 2019,
+        "ed2k://|file|Serie.X.(2019).3x12.WEB-DL.1080p.mkv|1|" + "e" * 32 + "|/",
+        "S03E12") == ["Serie.X.2019.S03E12.WEB-DL.1080p",
+                      "Series.X.2019.S03E12.WEB-DL.1080p"],
+        "en series el episodio va en cada título de rescate")
+    revisar(arr._rescates_de_ficha((None, {}, {"title": ""}), 2024,
+                                   elink_bdrip) == [],
+            "sin ficha ni títulos no se inventa nada")
 
 
 asyncio.run(quinta_prueba())
