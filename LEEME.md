@@ -200,24 +200,33 @@ pulsar el botón el bot:
 3. Si no aparece (indexer lento, release retirada) o viene rechazada, lo dice.
    Si mularr aún no la anuncia, fabrica el magnet con el elink y lo empuja con
    `/release/push`. Y si el \*arr **no sabe leer el nombre** —`Unable to parse`,
-   `Unknown Quality`, `Unknown Movie. Unable to match`—, que es lo normal con
-   los nombres de hispashare (tildes, sin año, `HD720`, `Micro4K`…), repite el
-   push con el título limpio y, por último, con el de la ficha: `Título Año
-   Fuente Calidad` (`Terminator.Genesis.2015.BluRay.720p`), que sí entiende.
-   Ese título se compone con **todos** los nombres con los que el \*arr conoce
-   la ficha —el principal, el original y los alternativos—, porque Radarr y
-   Sonarr casan la release empujada con la biblioteca por ahí: el de
-   `/movie/lookup` puede venir en otro idioma que el que tiene la ficha dada de
-   alta y entonces no casa nunca. Un `400 Unable to parse` de un título no
-   corta la cascada (ese nombre no hay quien lo lea; el siguiente puede valer).
-   Solo cambia el nombre que se le manda: el magnet sigue llevando el elink de
-   verdad, así que se descarga el fichero avisado. Si el perfil de calidad
-   rechaza esa calidad (por ejemplo un perfil de 1080p con una release
-   `WEBDL-2160p`), el mensaje dice cuál es y no se insiste; y si lo que dice es
-   `Existing file meets cutoff`, el mensaje lo cuenta así («ya lo tienes a esa
-   calidad») en vez de hablar de nombres. Y si al final no entra nada, cae a
-   `MoviesSearch` / `SeasonSearch` / `SeriesSearch`. En series, si esa temporada
-   ya está completa, no busca nada.
+   `Unknown Quality`, `Unknown Movie. Unable to match`—, si **lo lee en otro
+   idioma** (`Spanish is wanted, but found English`) o si **no llega al mínimo
+   de formatos** del perfil —lo normal con los nombres de hispashare (tildes,
+   sin año, `HD720`, `Micro4K`…)—, repite el push con el título limpio y, por
+   último, con el de la ficha: `Título Año` delante y, detrás, **lo que ya traía
+   el nombre** (`Ahora.y.siempre.1934.(Spanish.English.Subs).BDRip.1080p.
+   x264-AC3`). La cola no es adorno: Radarr y Sonarr sacan del propio nombre el
+   idioma —si no lo dice dan por hecho **inglés**, y un perfil en castellano
+   tira la release con `Spanish is wanted, but found English`— y los tokens de
+   los formatos personalizados (`Spanish.Subs`, `x264`), que el perfil exige con
+   una puntuación mínima: un nombre inventado de cero saca 0 y no vale
+   (`Custom Formats have score 0 below ... minimum 4`). El principio («Título
+   Año») se compone con **todos** los nombres con los que el \*arr conoce la
+   ficha —el principal, el original y los alternativos—, porque Radarr y Sonarr
+   casan la release empujada con la biblioteca por ahí: el de `/movie/lookup`
+   puede venir en otro idioma que el que tiene la ficha dada de alta y entonces
+   no casa nunca. Un `400 Unable to parse` de un título no corta la cascada (ese
+   nombre no hay quien lo lea; el siguiente puede valer). Solo cambia el nombre
+   que se le manda: el magnet sigue llevando el elink de verdad, así que se
+   descarga el fichero avisado. Si el perfil de calidad rechaza esa calidad (por
+   ejemplo un perfil de 1080p con una release `WEBDL-2160p`), el mensaje dice
+   cuál es y no se insiste; y si lo que dice es `Existing file meets cutoff`, el
+   mensaje lo cuenta así («ya lo tienes a esa calidad») en vez de hablar de
+   nombres: los rechazos se ordenan por importancia antes de recortarlos, que si
+   no el idioma o los formatos tapaban el motivo bueno. Y si al final no entra
+   nada, cae a `MoviesSearch` / `SeasonSearch` / `SeriesSearch`. En series, si
+   esa temporada ya está completa, no busca nada.
 
 El mensaje de respuesta siempre cuenta qué ha pasado: añadida, ya estaba,
 temporada puesta en seguimiento, release rechazada con el motivo…
@@ -320,7 +329,7 @@ directorio: cada uno calcula la raíz del proyecto desde su propia ruta.
 | Script | Qué cubre |
 | --- | --- |
 | `prueba_callbacks.py` | `cb_ficha` y `cb_anadir`, paginación de la ficha y que todo `callback_data` cabe en 64 bytes. |
-| `prueba_entregas.py` | Agrupación de ficheros en releases, el texto de la ficha, el reenvío del último aviso al arrancar y los rechazos del \*arr (motivo traducido y títulos de rescate con los nombres de la ficha, incluido que un `400` no corta la cascada). |
+| `prueba_entregas.py` | Agrupación de ficheros en releases, el texto de la ficha, el reenvío del último aviso al arrancar y los rechazos del \*arr (motivo traducido y ordenado por importancia —idioma y formatos incluidos— y títulos de rescate que conservan la cola del nombre, con los nombres de la ficha y sin que un `400` corte la cascada). |
 | `prueba_serie.py` | `Titulo.es_serie`: Radarr o Sonarr, temporada del alta y anotación del añadido. |
 | `prueba_capturar.py` | El menú de descargas: release entera, últimos N, elegir capítulo, solo alta, el `🔥` del aviso y la ayuda. |
 

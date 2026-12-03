@@ -328,9 +328,23 @@ def septima_prueba():
             ("WEBDL-2160p is not wanted in profile", "no admite WEBDL-2160p"),
             ("Unable to parse release", "no sabe leer el nombre"),
             ("Unknown Movie. Unable to match to correct movie", "no lo reconoce"),
-            ("Unknown Quality", "no reconoce la calidad")):
+            ("Unknown Quality", "no reconoce la calidad"),
+            # el *arr saca el idioma del nombre y sin el da por hecho ingles
+            ("Spanish is wanted, but found English",
+             "el perfil pide castellano y la release viene en inglés"),
+            ("Custom Formats  have score 0 below Movie's profile minimum 4",
+             "mínimo de formatos del perfil")):
         motivo = arr._motivos({"rejections": [rechazo]})
         revisar(esperado in motivo, f"{rechazo!r} -> {motivo!r}")
+
+    # con varios rechazos manda el que de verdad impide la descarga: el idioma y
+    # los formatos solo dicen como ha leido el nombre, y tapaban lo importante
+    varios = arr._motivos({"rejections": [
+        "Custom Formats  have score 0 below Movie's profile minimum 4",
+        "Spanish is wanted, but found English",
+        "Existing file meets cutoff: WEB 1080p (WEBDL-1080p)"]})
+    revisar(varios.startswith("ya lo tienes a esa calidad"),
+            f"primero el motivo de verdad: {varios!r}")
 
     # 2. el titulo de rescate: sin tildes, con año y con la calidad del fichero
     elink = ("ed2k://|file|Terminator.Génesis.(Spanish.English.Subs).HD720."
@@ -341,13 +355,26 @@ def septima_prueba():
     revisar(arr._episodio_del_nombre(
         "ed2k://|file|Serie.(2019).(T03E07).HDTV.1080p.mkv|1|" + "c" * 32 + "|/")
         == "S03E07", "el S03E07 sale también de los nombres con T03E07")
-    # la fuente se copia del nombre: sin ella el *arr da por hecho HDTV
+    # la fuente se copia del nombre: sin ella el *arr da por hecho HDTV, y con
+    # la cola se copian tambien los idiomas y los tokens de los formatos
     bdrip = arr.titulo_rescate(
         "Terminator Génesis", 2015,
         "ed2k://|file|Terminator.Genesis.(2015).BDrip.1080p.x264.mkv|1|"
         + "d" * 32 + "|/")
-    revisar(bdrip == "Terminator.Genesis.2015.BluRay.1080p",
-            f"con BDrip la fuente no se pierde: {bdrip!r}")
+    revisar(bdrip == "Terminator.Genesis.2015.BDrip.1080p.x264",
+            f"con BDrip la calidad no se pierde: {bdrip!r}")
+    # el nombre que Radarr no casaba: "(Henry.Hathaway,1934)" mete el director
+    # con el año, y asi contesta "Unknown Movie". Delante la ficha y su año,
+    # detras lo que traia el nombre: idiomas y calidad, que es de donde saca el
+    # idioma (sin el, da por hecho ingles) y los formatos del perfil
+    ahora = arr.titulo_rescate(
+        "Ahora y siempre", 1934,
+        "ed2k://|file|Ahora.y.siempre.(Henry.Hathaway,1934).(Spanish.English."
+        "Subs).BDRip.1080p.x264-AC3.by.Marc27.(hispashare.com).mkv|1|"
+        + "f" * 32 + "|/")
+    revisar(ahora == ("Ahora.y.siempre.1934.Spanish.English.Subs.BDRip.1080p."
+                      "x264-AC3"),
+            f"ficha y año delante, idiomas y calidad detras: {ahora!r}")
     web = arr.titulo_rescate(
         "Serie X", 2019,
         "ed2k://|file|Serie.X.(2019).3x12.WEB-DL.1080p.mkv|1|" + "e" * 32 + "|/",
@@ -405,6 +432,18 @@ def septima_prueba():
     decision = falso.empujar("b" * 32, elink, rescates=["Hellboy.2024.720p"])
     revisar(decision.get("approved") and len(falso.titulos) == 2,
             f"tras un 400 se sigue probando: {falso.titulos}")
+
+    # y lo mismo con el idioma y los formatos, que tambien se leen del nombre:
+    # el nombre sin idiomas es "English" para Radarr y el rescate, que los trae,
+    # pasa el perfil
+    falso = ArFalso([
+        {"rejections": ["Spanish is wanted, but found English"]},
+        {"rejections": ["Custom Formats  have score 0 below Movie's profile "
+                        "minimum 4"]},
+        {"approved": True}])
+    decision = falso.empujar("b" * 32, elink, rescates=[rescate])
+    revisar(decision.get("approved") and falso.titulos[-1] == rescate,
+            f"idioma y formatos se reintentan con el rescate: {falso.titulos}")
 
     # y si no hay ningún título que valga, el mensaje es el del *arr
     class ArQueFalla(arr.Servicio):
@@ -489,11 +528,13 @@ def septima_prueba():
                                 {"title": "Hellboy y el hombre torcido"}]},
          {"title": "Hellboy: The Crooked Man"}),
         2024, elink_bdrip)
-    revisar(rescates[0] == "Hellboy.El.hombre.retorcido.2024.BluRay.1080p",
+    revisar(rescates[0].startswith("Hellboy.El.hombre.retorcido.2024."),
             f"primero el título de la ficha: {rescates}")
-    revisar("Hellboy.The.Crooked.Man.2024.BluRay.1080p" in rescates,
+    revisar("Spanish.English.Subs.BDRip.1080p.x264-EAC3" in rescates[0],
+            f"con los idiomas y la calidad del fichero detrás: {rescates[0]}")
+    revisar(any(r.startswith("Hellboy.The.Crooked.Man.2024.") for r in rescates),
             f"también el original, que es por donde busca Radarr: {rescates}")
-    revisar("Hellboy.y.el.hombre.torcido.2024.BluRay.1080p" in rescates,
+    revisar(any(r.startswith("Hellboy.y.el.hombre.torcido.2024.") for r in rescates),
             f"y los alternativos: {rescates}")
     revisar(len(rescates) == len(set(rescates)),
             f"sin repetir ninguno: {rescates}")

@@ -19,8 +19,10 @@ Con eso, "cazar" la release exacta tiene dos caminos:
    de modo que la decision la sigue tomando el *arr con su perfil y su lista de
    seguimiento, pero sin depender del catalogo de mularr. Con los nombres de
    hispashare (tildes, sin año, `HD720`...) el *arr contesta a veces "unable to
-   parse": para eso esta `titulo_rescate()`, que prueba el nombre de la ficha
-   con su año y su calidad sin tocar el elink que se descarga.
+   parse", y como el idioma y los formatos personalizados los saca del propio
+   nombre, tambien puede contestar "Spanish is wanted, but found English": para
+   eso esta `titulo_rescate()`, que pone la ficha y su año delante y deja detras
+   los idiomas y la calidad del nombre, sin tocar el elink que se descarga.
 """
 from __future__ import annotations
 
@@ -55,16 +57,40 @@ CAZAR = _si(os.getenv("CAZAR_RELEASE"))
 #: Nombre del indexer Torznab de mularr, para elegirlo si hay varios.
 INDEXER = (os.getenv("ARR_INDEXER") or "mularr").strip()
 
+#: Como llama el *arr a cada idioma -> como se dice en el boton.
+IDIOMAS = {"english": "inglés", "spanish": "castellano", "french": "francés",
+           "german": "alemán", "italian": "italiano", "portuguese": "portugués",
+           "japanese": "japonés", "korean": "coreano", "russian": "ruso",
+           "chinese": "chino", "dutch": "neerlandés", "swedish": "sueco",
+           "unknown": "sin idioma", "any": "cualquiera", "original": "el original"}
+
+
+def _idioma(nombre: str) -> str:
+    """Los idiomas que nombra el *arr, en castellano (o tal cual)."""
+    texto = str(nombre or "").strip()
+    original = re.fullmatch(r"original language \((.+)\)", texto, re.IGNORECASE)
+    if original:                        # "Original Language (English)"
+        return f"el idioma original ({_idioma(original.group(1))})"
+    if "," in texto:                    # "English, Unknown"
+        return ", ".join(_idioma(parte) for parte in texto.split(","))
+    return IDIOMAS.get(texto.lower(), texto)
+
+
 #: Rechazos de Radarr/Sonarr -> lo que se le cuenta al usuario. Se buscan en
 #: orden y, si el patron trae grupos con nombre, se rellenan en el texto: asi
 #: "WEBDL-2160p is not wanted in profile" acaba en "el perfil no admite
-#: WEBDL-2160p", que dice cual es la calidad que sobra.
+#: WEBDL-2160p", que dice cual es la calidad que sobra. El orden es tambien el
+#: de importancia en el mensaje: primero lo que de verdad impide la descarga y
+#: al final lo que solo dice como ha leido la release (`_peso`), que si no tapa
+#: el motivo bueno (el *arr rechaza por cuatro cosas y la que importa es una).
 MOTIVOS = (
     (r"existing file meets cutoff", "ya lo tienes a esa calidad"),
     (r"existing file and the quality profile does not allow upgrades",
      "ya lo tienes y el perfil no permite mejorarlo"),
     (r"already meets cutoff|already in queue|in queue already",
      "ya hay una descarga igual en la cola"),
+    (r"blacklist|blocklist", "esa release está en la lista negra"),
+    (r"download client", "el cliente de descarga (mularr) no está disponible"),
     (r"(?P<calidad>[\w .+\-]+?) is not wanted in profile",
      "el perfil no admite {calidad}"),
     (r"episode wasn'?t requested", "ese episodio no está en seguimiento"),
@@ -75,9 +101,17 @@ MOTIVOS = (
      "no lo reconoce como parte de la ficha"),
     (r"unable to parse", "no sabe leer el nombre del fichero"),
     (r"unknown quality|quality .*unknown", "no reconoce la calidad de la release"),
+    # el *arr saca el idioma del propio nombre; si no lo dice da por hecho
+    # ingles y un perfil en castellano lo tira ("Spanish is wanted, but found
+    # English"). Es lo que arregla el titulo de rescate, que copia los idiomas
+    (r"(?P<quiero>[\w ()]+?) is wanted, but found (?P<trae>[\w ,.\-]+)$",
+     lambda grupos: (f"el perfil pide {_idioma(grupos['quiero'])} y la release "
+                     f"viene en {_idioma(grupos['trae'])}")),
+    # ...y los formatos personalizados, que salen de los tokens del nombre
+    (r"custom formats?\s+have score (?P<puntos>-?\d+) below .*"
+     r"minimum (?P<minimo>-?\d+)",
+     "no llega al mínimo de formatos del perfil ({puntos} < {minimo})"),
     (r"not a custom format upgrade|custom formats", "los formatos no lo mejoran"),
-    (r"blacklist|blocklist", "esa release está en la lista negra"),
-    (r"download client", "el cliente de descarga (mularr) no está disponible"),
 )
 
 
@@ -178,6 +212,30 @@ def _episodio_del_nombre(elink: str) -> str:
     return ""
 
 
+def _cola_del_nombre(elink: str, anyo=None, episodio: str = "") -> str:
+    """Lo que el nombre de hispashare trae detras de la ficha: idiomas y calidad.
+
+    Se corta por donde acaba la ficha —el S03E12 (o 3x12) del capitulo, o el año
+    de la pelicula— y se devuelve el resto del nombre ya limpio de
+    `titulo_release()`, que es donde la firma del tracker y el ".by.<ripper>" ya
+    no estan. Con "Ahora.y.siempre.(Henry.Hathaway,1934).(Spanish.English.Subs).
+    BDRip.1080p.x264-AC3.by.Marc27.(hispashare.com).mkv" devuelve
+    "Spanish.English.Subs.BDRip.1080p.x264-AC3".
+    """
+    limpio = titulo_release(elink)
+    if not limpio:
+        return ""
+    ancla = None
+    if episodio:
+        ancla = re.search(r"[SsTt]\d{1,2}[EeCc]\d{1,3}"
+                          r"|(?<![\dA-Za-z])\d{1,2}x\d{2,3}(?![\dA-Za-z])", limpio)
+    if ancla is None and anyo:
+        ancla = re.search(rf"(?<!\d){int(anyo)}(?!\d)", limpio)
+    if ancla is None:
+        return ""
+    return limpio[ancla.end():].strip(" ._-")
+
+
 def titulo_rescate(titulo: str, anyo=None, elink: str = "",
                    episodio: str = "") -> str:
     """Un nombre que Radarr y Sonarr reconocen seguro: ficha, año y calidad.
@@ -185,31 +243,50 @@ def titulo_rescate(titulo: str, anyo=None, elink: str = "",
     Media hispashare llega como "Terminator.Génesis.(Spanish.English.Subs).
     HD720.x264-AC3": sin año, con tildes y con resoluciones que no son las de
     siempre, y el *arr contesta "Unable to parse release". Con la ficha de
-    TMDb/TVDB se compone "Terminator.Genesis.2015.BluRay.720p", que si entiende.
-    La fuente se copia del nombre cuando se reconoce: sin ella el *arr da por
-    hecho HDTV y el perfil puede tirarla. Solo cambia el titulo que se le manda:
-    el magnet sigue llevando el elink de verdad, asi que lo que se descarga es
-    el fichero avisado.
+    TMDb/TVDB se compone el principio ("Terminator.Genesis.2015") y detras se
+    copia **tal cual** lo que ya traia el nombre ("Spanish.English.Subs.HD720.
+    x264-AC3"), que no es adorno:
+
+    * el idioma sale del nombre y, si no lo dice, el *arr da por hecho **ingles**
+      y un perfil en castellano tira la release ("Spanish is wanted, but found
+      English"); y
+    * los formatos personalizados tambien salen de ahi ("Spanish.Subs", "x264")
+      y el perfil exige un minimo de puntuacion: un nombre inventado de cero
+      saca 0 y no vale ("Custom Formats have score 0 below ... minimum 4").
+
+    Solo cambia el titulo que se le manda: el magnet sigue llevando el elink de
+    verdad, asi que lo que se descarga es el fichero avisado.
     """
     piezas = [re.sub(r"[^A-Za-z0-9]+", ".", _sin_acentos(titulo)).strip(" .")]
-    if anyo:
-        piezas.append(str(int(anyo)))
+    if anyo and str(int(anyo)) not in piezas[0].split("."):
+        piezas.append(str(int(anyo)))    # "Trinity 2026" no lleva "2026.2026"
     if episodio:
         piezas.append(episodio)
-    piezas.append(_fuente_del_nombre(elink))
-    piezas.append(_resolucion_del_nombre(elink))
+    cola = _cola_del_nombre(elink, anyo, episodio)
+    if cola:
+        piezas.append(cola)
+    else:
+        # sin año ni episodio en el nombre no hay donde cortar: al menos la
+        # fuente y la resolucion, que sin fuente el *arr da por hecho HDTV
+        piezas.append(_fuente_del_nombre(elink))
+        piezas.append(_resolucion_del_nombre(elink))
     return ".".join(pieza for pieza in piezas if pieza)
 
 
-#: Rechazos que un titulo mejor puede arreglar (el fichero no esta mal: es que
-#: el *arr no sabe que ficha es, o con que calidad se come el nombre).
-_NO_RECONOCE = re.compile(r"unable to (parse|match)"
-                          r"|unknown (movie|series|quality)")
+#: Rechazos que otro titulo puede arreglar. No es solo que el *arr no sepa que
+#: ficha es o con que calidad se come el nombre: tambien saca del propio nombre
+#: el idioma (sin el, da por hecho ingles) y los tokens de los formatos
+#: personalizados, que el perfil exige con una puntuacion minima. Con los nombres
+#: de hispashare, "(Spanish.English.Subs)" y "x264-AC3" son justo eso.
+_ARREGLABLE = re.compile(r"unable to (parse|match)"
+                         r"|unknown (movie|series|quality)"
+                         r"|is wanted, but found"
+                         r"|custom formats?\s+have score")
 
 
-def _no_reconoce(decision: dict) -> bool:
-    """El *arr no ha sabido leer la release que le empujamos."""
-    return any(_NO_RECONOCE.search(str(motivo).lower())
+def _arreglable(decision: dict) -> bool:
+    """La release no esta mal: es que hay que mandarsela con otro nombre."""
+    return any(_ARREGLABLE.search(str(motivo).lower())
                for motivo in decision.get("rejections") or [])
 
 
@@ -218,6 +295,8 @@ def _traducir(texto: str) -> str:
     for patron, traduccion in MOTIVOS:
         encontrado = re.search(patron, str(texto), flags=re.IGNORECASE)
         if encontrado:
+            if callable(traduccion):    # hay motivos que necesitan traducir
+                return traduccion(encontrado.groupdict())    # el idioma
             try:
                 return traduccion.format(**encontrado.groupdict())
             except (KeyError, IndexError):
@@ -407,14 +486,16 @@ class Servicio:
         El titulo va tal cual lo publica hispashare, que es el que mularr
         anuncia y el que ya conocen los perfiles (formatos personalizados
         incluidos). Si el *arr contesta que no sabe leerlo ("unable to parse",
-        "unknown quality", "unable to match"), se reintenta con el titulo
-        limpio de `titulo_release()` y con los de `rescates`: el nombre de la
-        ficha con su año y su calidad, que compone `_rescates_de_ficha()` (uno
-        por cada titulo con el que el *arr conoce la ficha, que es por donde
-        busca). Se para en la primera decision que no sea un "no lo
-        reconozco": si el perfil la rechaza, ningun titulo lo arregla. Un 400
-        ("Unable to parse") tampoco corta la cascada: ese titulo no hay quien
-        lo lea, pero el siguiente puede valer.
+        "unknown quality", "unable to match"), que la lee en otro idioma ("is
+        wanted, but found English") o que no llega al minimo de formatos, se
+        reintenta con el titulo limpio de `titulo_release()` y con los de
+        `rescates`: el nombre de la ficha con su año, la calidad y los idiomas
+        del fichero, que compone `_rescates_de_ficha()` (uno por cada titulo con
+        el que el *arr conoce la ficha, que es por donde busca). Se para en la
+        primera decision que no se pueda arreglar cambiando el nombre: si el
+        perfil la rechaza de verdad ("ya lo tienes a esa calidad"), ningun
+        titulo lo cambia. Un 400 ("Unable to parse") tampoco corta la cascada:
+        ese titulo no hay quien lo lea, pero el siguiente puede valer.
         """
         enlace = magnet(elink, hash_fichero)
         if not enlace:
@@ -448,7 +529,7 @@ class Servicio:
                 ultimo_error = error
                 continue
             ultimo_error = None
-            if not _no_reconoce(decision):
+            if not _arreglable(decision):
                 break
         if ultimo_error is not None and not decision:
             raise ultimo_error
@@ -668,19 +749,34 @@ def _por_hash(releases, hash_fichero: str) -> dict | None:
     return None
 
 
+def _peso(texto: str) -> int:
+    """Que importante es un rechazo: su sitio en MOTIVOS (lo grave, primero)."""
+    for indice, (patron, _) in enumerate(MOTIVOS):
+        if re.search(patron, str(texto), flags=re.IGNORECASE):
+            return indice
+    return len(MOTIVOS)
+
+
 def _motivos(release: dict) -> str:
-    """Los rechazos del *arr, traducidos y en corto (para el mensaje)."""
+    """Los rechazos del *arr, traducidos y en corto (para el mensaje).
+
+    El *arr rechaza por todo lo que no le cuadra, asi que se ordenan por
+    importancia antes de recortar: contar "Spanish is wanted, but found English"
+    cuando lo que pasa es que "ya lo tienes a esa calidad" lía mas que ayuda.
+    """
     from formato import esc
 
-    motivos: list[str] = []
+    motivos: list[tuple[int, str]] = []
     for motivo in release.get("rejections") or []:
         if not motivo:
             continue
         texto = str(motivo)
         frase = _traducir(texto) or texto[:120]
-        if frase not in motivos:
-            motivos.append(frase)
-    return esc("; ".join(motivos[:3])) or "sin permisos en el perfil"
+        if frase not in [ya_dicha for _, ya_dicha in motivos]:
+            motivos.append((_peso(texto), frase))
+    motivos.sort(key=lambda par: par[0])
+    return (esc("; ".join(frase for _, frase in motivos[:3]))
+            or "sin permisos en el perfil")
 
 
 def _motivo_de_error(error: Exception) -> str:
@@ -701,7 +797,8 @@ def _en_cola(servicio: Servicio, releases, pendientes,
     eD2K) y, si mularr todavia no lo anuncia, se le empuja el magnet del elink.
     `rescates` son los titulos de `_rescates_de_ficha()` para cuando el *arr se
     atasca con el nombre que publica mularr (aunque ya lo tenga en su indice, si
-    no lo sabe leer no hay nada que coger: hay que empujarlo con otro nombre).
+    no lo sabe leer —o lo lee en otro idioma, o sin formatos— no hay nada que
+    coger: hay que empujarlo con otro nombre, que es lo que arregla el rescate).
     Devuelve las lineas del mensaje (vacio si no habia nada que encargar).
     """
     from formato import esc
@@ -715,11 +812,11 @@ def _en_cola(servicio: Servicio, releases, pendientes,
     rechazos: list[str] = []
     for hash_fichero, elink in pedidos:
         objetivo = _por_hash(releases, hash_fichero)
-        # si el *arr no sabe leerla, cogerla daria el mismo rechazo: se prueba
-        # el push con el titulo de rescate
-        ilegible = (objetivo is not None and bool(objetivo.get("rejected"))
-                    and _no_reconoce(objetivo))
-        if objetivo is not None and not ilegible:
+        # si la rechaza por algo que otro nombre arregla (no la sabe leer, otro
+        # idioma, formatos), cogerla daria el mismo rechazo: se empuja el rescate
+        arreglable = (objetivo is not None and bool(objetivo.get("rejected"))
+                      and _arreglable(objetivo))
+        if objetivo is not None and not arreglable:
             if objetivo.get("rejected"):
                 rechazos.append(_motivos(objetivo))
                 continue
@@ -839,14 +936,16 @@ def anadir_pelicula(imdb_id: str, hash_fichero: str = "", elink: str = "",
     if not encontrada or not encontrada.get("tmdbId"):
         return f"⚠️ TMDb no conoce {imdb_id}: Radarr no puede añadirla."
 
-    nombre = _nombre(encontrada)
     try:
         pelicula = RADARR.en_biblioteca(encontrada["tmdbId"])
-        if pelicula is None:
+        nueva = pelicula is None
+        if nueva:
             pelicula = RADARR.anadir(encontrada)
-            lineas = [f"✅ <b>Añadida a Radarr</b>: {nombre}"]
-        else:
-            lineas = [f"ℹ️ <b>Ya estaba en Radarr</b>: {nombre}"]
+        # el nombre con el que esta dada de alta, que no tiene por que ser el de
+        # TMDb (la ficha en castellano y el lookup en ingles, por ejemplo)
+        nombre = _nombre(pelicula) or _nombre(encontrada)
+        lineas = [("✅ <b>Añadida a Radarr</b>: " if nueva
+                   else "ℹ️ <b>Ya estaba en Radarr</b>: ") + nombre]
     except ErrorArr as error:
         return f"⚠️ {error}"
 
