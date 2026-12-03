@@ -80,7 +80,7 @@ import hispashare                                                       # noqa: 
 import novedades                                                        # noqa: E402
 
 LOG = logging.getLogger("hispabot")
-VERSION = "1.3"
+VERSION = "1.4"      # 1.4: el rescate conserva idiomas y calidad (lo enseña /estado)
 
 
 def _entero(nombre: str, defecto: int) -> int:
