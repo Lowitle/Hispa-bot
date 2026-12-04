@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Prueba de la busqueda sin teclear el comando: /buscar, texto suelto y "otra".
 
-No toca la red: `hispashare.buscar` se cambia por una funcion de mentira, asi
-que tambien vale con la API caida o sin cupo.
+No toca la red: `hispashare.buscar` y `hispashare._peticion` se cambian por
+dobles, asi que tambien vale con la API caida o sin cupo.
 """
 import asyncio
 import os
