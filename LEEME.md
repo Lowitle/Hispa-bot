@@ -142,21 +142,29 @@ bot, de ahí que baste con escribir.
 
 ### Cuando el título no se escribe igual
 
-`q` de la API compara **literalmente**, comas y tildes incluidas: buscar `come
-reza ladra` no encuentra `Come, reza, ladra` (la ficha está guardada con las
-comas pegadas a la palabra). Para que eso no acabe en «Sin resultados», el bot
-prueba hasta tres veces y se queda con lo primero que suene:
+`q` de la API compara **literalmente**: las mayúsculas dan igual, pero las comas
+y las tildes no. Buscar `come reza ama` no encuentra `Come, reza, ama` (la ficha
+está guardada con las comas pegadas a la palabra). Para que eso no acabe en
+«Sin resultados», el bot prueba por este orden y se queda con lo primero que
+suene:
 
 1. la consulta **tal cual** —si acierta, una sola petición, como siempre—;
 2. la misma con la **puntuación arreglada** (`come,reza,ladra` →
-   `come, reza, ladra`, que es como están los títulos);
-3. su **palabra más larga** (`ladra`), quedándose solo con las fichas que tienen
-   todas las palabras, sin importar el orden, las mayúsculas ni las tildes
-   (`anillos del senor` → *El señor de los anillos*). Si al final sobra alguna
-   palabra (un actor que no está en el título), se ofrecen igualmente las fichas
-   encontradas: mejor eso que nada.
+   `come, reza, ladra`);
+3. la misma con la **coma de las listas** puesta a mano (`come reza ama` →
+   `come, reza, ama`), salvo que lleve artículos o preposiciones, que entonces
+   nunca va así;
+4. cada **palabra clave**, de la más larga a la más corta (`ladra` antes que
+   `come`, que aparece hasta en las sinopsis), quedándose solo con las fichas que
+   tienen todas las palabras, sin importar el orden, las mayúsculas ni las tildes
+   (`anillos del senor` → *El señor de los anillos*).
 
-El coste máximo es de **tres peticiones** de cupo, y solo cuando las anteriores
+Y nada de rellenar con lo que no encaja: si al final sobra alguna palabra (un
+actor que no está en el título), se dice «Sin resultados» y se sugiere probar con
+menos palabras. Antes se devolvían las fichas de la última prueba y salían
+títulos que no tenían nada que ver.
+
+El coste máximo es de **cuatro peticiones** de cupo, y solo cuando las anteriores
 no han dado nada; si se escribe el título tal cual, sigue costando una. Los
 botones, la ficha y el resto del bot no cambian.
 
@@ -368,7 +376,7 @@ directorio: cada uno calcula la raíz del proyecto desde su propia ruta.
 | `prueba_entregas.py` | Agrupación de ficheros en releases, el texto de la ficha, el reenvío del último aviso al arrancar y los rechazos del \*arr (motivo traducido y ordenado por importancia —idioma y formatos incluidos— y títulos de rescate que conservan la cola del nombre, con los nombres de la ficha y sin que un `400` corte la cascada). |
 | `prueba_serie.py` | `Titulo.es_serie`: Radarr o Sonarr, temporada del alta y anotación del añadido. |
 | `prueba_capturar.py` | El menú de descargas: release entera, últimos N, elegir capítulo, solo alta, el `🔥` del aviso y la ayuda. |
-| `prueba_busqueda.py` | La búsqueda sin comando: `/buscar` a secas abre la ventanita (`ForceReply`), el texto suelto busca (y en un grupo solo si responde al bot), los resultados llevan «Buscar otra» y la ayuda lo cuenta. Además, la búsqueda tolerante con una API de mentira: sin comas, con la coma pegada, sin tildes y con el orden cambiado, y que no gaste más de tres peticiones. Sin red: `hispashare.buscar` y `hispashare._peticion` se sustituyen por dobles. |
+| `prueba_busqueda.py` | La búsqueda sin comando: `/buscar` a secas abre la ventanita (`ForceReply`), el texto suelto busca (y en un grupo solo si responde al bot), los resultados llevan «Buscar otra» y la ayuda lo cuenta. Además, la búsqueda tolerante con una API de mentira: sin comas, con la coma pegada, con la coma de la lista puesta a mano, sin tildes y con el orden cambiado; que no devuelva fichas que no encajan y que no gaste más de cuatro peticiones. Sin red: `hispashare.buscar` y `hispashare._peticion` se sustituyen por dobles. |
 
 ---
 

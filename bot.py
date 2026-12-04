@@ -81,7 +81,7 @@ import hispashare                                                       # noqa: 
 import novedades                                                        # noqa: E402
 
 LOG = logging.getLogger("hispabot")
-VERSION = "1.6"      # 1.6: /buscar acierta sin comas, sin tildes y con otro orden
+VERSION = "1.7"      # 1.7: /buscar pone la coma de las listas y no rellena con lo que no encaja
 
 
 def _entero(nombre: str, defecto: int) -> int:

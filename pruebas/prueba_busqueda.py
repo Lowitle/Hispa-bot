@@ -98,16 +98,22 @@ def falsa_busqueda(resultados):
     return vistas
 
 
-#: Lo que tiene la web de mentira. `q` compara literalmente y con tildes, igual
-#: que la de verdad: "come reza ladra" no encuentra "Come, reza, ladra".
+#: Lo que tiene la web de mentira. `q` compara literalmente (mayusculas aparte)
+#: y con tildes, igual que la de verdad: "come reza ama" no encuentra "Come,
+#: reza, ama".
 CATALOGO = (
-    {"id": 1, "title": "Come, reza, ladra", "original_title": "Eat Pray Love",
+    {"id": 1, "title": "Come, reza, ama", "original_title": "Eat Pray Love",
+     "production_year": 2010, "type": "movie"},
+    {"id": 2, "title": "Come, reza, ladra", "original_title": "Eat Pray Kill",
      "production_year": 2026, "type": "movie"},
-    {"id": 2, "title": "Alien, el octavo pasajero", "original_title": "Alien",
+    {"id": 3, "title": "Alien, el octavo pasajero", "original_title": "Alien",
      "production_year": 1979, "type": "movie"},
-    {"id": 3, "title": "El señor de los anillos: Las dos torres",
+    {"id": 4, "title": "El señor de los anillos: Las dos torres",
      "original_title": "The Lord of the Rings: The Two Towers",
      "production_year": 2002, "type": "movie"},
+    {"id": 5, "title": "We Come in Peace (Temporada 1)",
+     "original_title": "We Come in Peace", "production_year": 2025,
+     "type": "series"},
 )
 
 
@@ -217,8 +223,15 @@ async def probar() -> None:
     titulos = hispashare.buscar("come reza ladra")
     revisar([t.nombre for t in titulos] == ["Come, reza, ladra"],
             f"sin comas encuentra la ficha: {[t.nombre for t in titulos]}")
-    revisar(pedidas == ["come reza ladra", "ladra"],
-            f"y cuesta dos peticiones, no una: {pedidas}")
+    revisar(pedidas == ["come reza ladra", "come, reza, ladra"],
+            f"poniendo la coma de la lista: {pedidas}")
+
+    pedidas = falsa_api()
+    titulos = hispashare.buscar("come reza ama")
+    revisar([t.nombre for t in titulos] == ["Come, reza, ama"],
+            f"y no la vecina: {[t.nombre for t in titulos]}")
+    revisar(pedidas == ["come reza ama", "come, reza, ama"],
+            f"con dos peticiones: {pedidas}")
 
     pedidas = falsa_api()
     titulos = hispashare.buscar("come,reza,ladra")
@@ -240,17 +253,18 @@ async def probar() -> None:
             f"tira de la palabra mas larga: {pedidas}")
 
     pedidas = falsa_api()
+    titulos = hispashare.buscar("come reza perro")
+    revisar(titulos == [], f"si sobra una palabra, nada de relleno: "
+                           f"{[t.nombre for t in titulos]}")
+    revisar(len(pedidas) <= 4, f"sin pasarse del cupo: {len(pedidas)} peticiones")
+
+    pedidas = falsa_api()
     revisar(hispashare.buscar("zzzz qqqq") == [], "sin nada que encontrar: vacio")
-    revisar(len(pedidas) <= 3, f"sin pasarse del cupo: {len(pedidas)} peticiones")
+    revisar(len(pedidas) <= 4, f"cuatro peticiones como mucho: {len(pedidas)}")
 
     pedidas = falsa_api()
     hispashare.buscar("zzzz qqqq", maximo=1)
     revisar(len(pedidas) == 1, f"`maximo` corta los reintentos: {len(pedidas)}")
-
-    pedidas = falsa_api()
-    titulos = hispashare.buscar("come ladra perro")
-    revisar([t.nombre for t in titulos] == ["Come, reza, ladra"],
-            "si sobra una palabra, mejor lo que hay que nada")
 
 
 asyncio.run(probar())

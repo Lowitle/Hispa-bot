@@ -18,9 +18,10 @@ conocer. Tres detalles que conviene tener presentes:
   una ficha suelta se pide por IMDb o por `q` (`por_id()`), y se cachea porque
   la vista de ficha se pagina. El nombre del fichero dentro del elink es la
   unica fuente del ripper, de la temporada y de los episodios. Y `q` compara
-  **literalmente**, comas incluidas ("come reza ladra" no encuentra "Come,
-  reza, ladra"), por eso `buscar()` reintenta con la puntuacion arreglada y con
-  la palabra mas larga antes de darse por vencida.
+  **literalmente** (las mayusculas no importan, pero las comas y las tildes si:
+  "come reza ama" no encuentra "Come, reza, ama"), por eso `buscar()` reintenta
+  con la coma de las listas puesta a mano y con cada palabra clave antes de
+  darse por vencida.
 
 Y ojo con las dos palabras, que la web usa con sentido propio:
 
@@ -725,13 +726,31 @@ def _puntuacion(consulta: str) -> str:
     return arreglada if arreglada != consulta else ""
 
 
-def _palabra_clave(consulta: str) -> str:
-    """La palabra que mas distingue: la mas larga que no sea de relleno."""
+def _con_comas(consulta: str) -> str:
+    """'come reza ama' -> 'come, reza, ama', o '' si no tiene pinta de lista.
+
+    La web guarda los titulos con lista con la coma pegada a la palabra ("Come,
+    reza, ama") y `q` compara literalmente, asi que ahi hay que meter la coma a
+    mano. No se intenta con frases que llevan articulos o preposiciones
+    ("el padrino parte ii"), que nunca van asi.
+    """
+    if re.search(r"[,;:!?]", consulta):
+        return ""
+    palabras = consulta.split()
+    if len(palabras) < 2 or any(_plano(p) in VACIAS for p in palabras):
+        return ""
+    return ", ".join(palabras)
+
+
+def _palabras_clave(consulta: str) -> list[str]:
+    """Las palabras que mas distinguen, de la mas larga a la mas corta.
+
+    Se prueban en ese orden porque la mas larga es la que menos fichas comparte
+    (`ladra` antes que `come`, que aparece hasta en las sinopsis).
+    """
     palabras = [p for p in re.split(r"[^0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+", consulta) if p]
     utiles = [p for p in palabras if len(p) > 2 and _plano(p) not in VACIAS]
-    if not utiles:
-        return ""
-    return max(utiles, key=len)
+    return sorted(dict.fromkeys(utiles), key=len, reverse=True)
 
 
 def _encaja(titulo: Titulo, consulta: str) -> bool:
@@ -743,25 +762,33 @@ def _encaja(titulo: Titulo, consulta: str) -> bool:
     return all(palabra in heno for palabra in buscadas)
 
 
-def buscar(texto: str, maximo: int = 3) -> list[Titulo]:
+def buscar(texto: str, maximo: int = 4) -> list[Titulo]:
     """/buscar: el mismo endpoint, con el parametro `q`.
 
-    `q` compara literalmente, comas incluidas: "come reza ladra" no encuentra
-    "Come, reza, ladra". Asi que si la consulta tal cual no devuelve nada se
-    prueba con la puntuacion arreglada y despues con su palabra mas larga,
-    quedandose con las fichas que tienen todas las palabras (el titulo o el
-    original, sin acentos ni mayusculas). Cuesta como mucho `maximo` peticiones
-    del cupo, y solo las que hacen falta: con la primera acertando, una.
+    `q` compara literalmente (las mayusculas no, pero las comas y las tildes
+    si): "come reza ama" no encuentra "Come, reza, ama". Asi que si la consulta
+    tal cual no devuelve nada se prueba, por este orden, con la puntuacion
+    arreglada, con la coma de las listas puesta a mano y, por ultimo, con cada
+    palabra clave, quedandose solo con las fichas que tienen todas las palabras
+    (el titulo o el original, sin acentos ni mayusculas). Nada de devolver
+    fichas que no encajan: eso llenaba la pantalla de titulos que no eran.
+
+    Cuesta como mucho `maximo` peticiones del cupo, y solo las que hacen falta:
+    con la primera acertando, una.
     """
     consulta = " ".join((texto or "").split())
     if not consulta:
         return []
 
     gastadas = 0
+    #: Terminos ya pedidos (`q` no distingue mayusculas, pero si comas): asi no
+    #: se repite la misma peticion con otro envoltorio.
+    vistas = {consulta.lower()}
 
     def pedir(termino: str) -> list[Titulo]:
         nonlocal gastadas
         gastadas += 1
+        vistas.add(termino.lower())
         datos = _peticion("/titles", q=termino, sort_by="updated_at",
                           sort_order="desc")
         return _titulos(datos)
@@ -770,20 +797,24 @@ def buscar(texto: str, maximo: int = 3) -> list[Titulo]:
     if titulos:
         return titulos
 
-    arreglada = _puntuacion(consulta)
-    if arreglada and gastadas < maximo:
-        titulos = pedir(arreglada)
+    for variante in (_puntuacion(consulta), _con_comas(consulta)):
+        if not variante or variante.lower() in vistas:
+            continue
+        if gastadas >= maximo:
+            return []
+        titulos = pedir(variante)
         if titulos:
             return titulos
 
-    clave = _palabra_clave(consulta)
-    if not clave or _plano(clave) == _plano(consulta) or gastadas >= maximo:
-        return []
-    titulos = pedir(clave)
-    if not titulos:
-        return []
-    # mejor una ficha con una palabra que nada, aunque no cuadre del todo
-    return [titulo for titulo in titulos if _encaja(titulo, consulta)] or titulos
+    for clave in _palabras_clave(consulta):
+        if clave.lower() in vistas:
+            continue
+        if gastadas >= maximo:
+            break
+        encajan = [titulo for titulo in pedir(clave) if _encaja(titulo, consulta)]
+        if encajan:
+            return encajan
+    return []
 
 
 def por_imdb(imdb_id: str) -> Titulo | None:
