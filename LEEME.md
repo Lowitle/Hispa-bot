@@ -113,7 +113,8 @@ todo pasa por `curl_cffi` con huella de Chrome. `urllib` y `requests` no valen.
 | --- | --- |
 | `/start`, `/ayuda` | Alta del chat y chuleta de uso. |
 | `/novedades [n]` | Las últimas fichas tal y como están ahora (1 petición). |
-| `/buscar <texto>` | Busca una ficha en Hispashare. |
+| `/buscar` | Abre la ventanita para escribir el título (con `ForceReply`) y busca al enviarlo. |
+| `/buscar <texto>` | Busca directamente, sin pasar por la ventanita. |
 | `/filtrar` | Muestra los filtros de este chat. |
 | `/filtrar tipo pelis,series` | Tipos que llegan (pelis, series, docus, música). |
 | `/filtrar min 1080p` | Resolución mínima (2160p, 1080p, 720p… u `off`). |
@@ -126,6 +127,18 @@ todo pasa por `curl_cffi` con huella de Chrome. `urllib` y `requests` no valen.
 
 Los filtros son **por chat**: en un grupo puedes pedir solo series en 1080p y en
 privado todo lo demás.
+
+### Buscar sin teclear el comando
+
+El botón **Buscar** del menú lateral manda `/buscar` a secas, y el bot contesta
+con una **ventanita** (`ForceReply`): el campo de escribir queda enfocado y con
+la pista «Título, saga, actor…», así que se escribe el título y se envía, sin
+`/buscar` delante ni nada más. Además, **cualquier mensaje de texto sin comando
+se trata como búsqueda** en privado; en un grupo solo si responde a un mensaje
+del bot (el «¿Qué quieres buscar?» o una ficha), para no contestar a la charla.
+Los resultados llevan **🔎 Buscar otra** al final del teclado, que vuelve a abrir
+la ventanita sin subir al menú. El truco es que `ForceReply` cita el mensaje del
+bot, de ahí que baste con escribir.
 
 ---
 
@@ -164,7 +177,9 @@ estaba.
   release entera** y se llama como esa cabecera en negrita.
 - **`/novedades` y `/buscar`.** Cada resultado lleva su botón (`1 · El
   apartamento`) que abre la ficha del bot, y desde la ficha **‹ Volver a la
-  lista** repinta el índice en el mismo mensaje, sin volver a pedir nada.
+  lista** repinta el índice en el mismo mensaje, sin volver a pedir nada. En
+  `/buscar` el último botón es **🔎 Buscar otra**, que vuelve a abrir la
+  ventanita (ver *Buscar sin teclear el comando*).
 
 El orden es el de la publicación: el capítulo más nuevo (o la release más
 reciente) primero, así que la release del aviso es el primer botón de la ficha.
@@ -319,6 +334,7 @@ python pruebas\prueba_callbacks.py
 python pruebas\prueba_entregas.py
 python pruebas\prueba_serie.py
 python pruebas\prueba_capturar.py
+python pruebas\prueba_busqueda.py
 ```
 
 Cada comprobación imprime una línea (`OK` / `FALLO`) y el script termina con
@@ -332,6 +348,7 @@ directorio: cada uno calcula la raíz del proyecto desde su propia ruta.
 | `prueba_entregas.py` | Agrupación de ficheros en releases, el texto de la ficha, el reenvío del último aviso al arrancar y los rechazos del \*arr (motivo traducido y ordenado por importancia —idioma y formatos incluidos— y títulos de rescate que conservan la cola del nombre, con los nombres de la ficha y sin que un `400` corte la cascada). |
 | `prueba_serie.py` | `Titulo.es_serie`: Radarr o Sonarr, temporada del alta y anotación del añadido. |
 | `prueba_capturar.py` | El menú de descargas: release entera, últimos N, elegir capítulo, solo alta, el `🔥` del aviso y la ayuda. |
+| `prueba_busqueda.py` | La búsqueda sin comando: `/buscar` a secas abre la ventanita (`ForceReply`), el texto suelto busca (y en un grupo solo si responde al bot), los resultados llevan «Buscar otra» y la ayuda lo cuenta. Sin red: `hispashare.buscar` se sustituye por un doble. |
 
 ---
 
@@ -347,7 +364,7 @@ directorio: cada uno calcula la raíz del proyecto desde su propia ruta.
 | `bot.py` | Handlers, teclados, sondeo y `--preview` / `--ficha` / `--sembrar`. |
 | `comprobar.py` | Diagnóstico de tokens, API, base y *arr. |
 | `arrancar.bat` | Diagnóstico + arranque en Windows. |
-| `pruebas/` | Los cuatro scripts de prueba (ver *Pruebas*). |
+| `pruebas/` | Los cinco scripts de prueba (ver *Pruebas*). |
 | `datos/hispabot.db` | La base (se crea sola; no se sube al repositorio). |
 
 ---

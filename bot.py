@@ -67,11 +67,12 @@ from dotenv import load_dotenv
 
 load_dotenv()                   # antes de importar los modulos que leen .env
 
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update  # noqa: E402
+from telegram import (BotCommand, ForceReply, InlineKeyboardButton,                  # noqa: E402
+                      InlineKeyboardMarkup, Update)
 from telegram.constants import ParseMode                                             # noqa: E402
 from telegram.error import BadRequest, Forbidden, TelegramError                      # noqa: E402
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,          # noqa: E402
-                          ContextTypes)
+                          ContextTypes, MessageHandler, filters)
 
 import almacen                                                          # noqa: E402
 import arr                                                              # noqa: E402
@@ -80,7 +81,7 @@ import hispashare                                                       # noqa: 
 import novedades                                                        # noqa: E402
 
 LOG = logging.getLogger("hispabot")
-VERSION = "1.4"      # 1.4: el rescate conserva idiomas y calidad (lo enseña /estado)
+VERSION = "1.5"      # 1.5: /buscar abre la ventanita y el texto suelto busca
 
 
 def _entero(nombre: str, defecto: int) -> int:
@@ -779,8 +780,13 @@ def _teclado_confirmar(titulo, release, pagina: int, serie_completa: bool,
 
 
 
-def _teclado_lista(titulos, maximo: int = 8) -> InlineKeyboardMarkup | None:
-    """Un boton por ficha de /novedades o /buscar: abre su ficha en el bot."""
+def _teclado_lista(titulos, maximo: int = 8,
+                   buscar: bool = False) -> InlineKeyboardMarkup | None:
+    """Un boton por ficha de /novedades o /buscar: abre su ficha en el bot.
+
+    Con `buscar` se anade al final "🔎 Buscar otra", que vuelve a pedir el
+    texto: asi se busca sin salir de la conversacion ni subir a por el menu.
+    """
     filas = []
     for numero, titulo in enumerate(titulos[:maximo], 1):
         nombre = titulo.nombre_base
@@ -788,6 +794,8 @@ def _teclado_lista(titulos, maximo: int = 8) -> InlineKeyboardMarkup | None:
             nombre += f" ({titulo.anyo})"
         filas.append([InlineKeyboardButton(
             f"{numero} · {nombre}"[:64], callback_data=f"f:{titulo.id}")])
+    if buscar:
+        filas.append([InlineKeyboardButton("🔎 Buscar otra", callback_data="b")])
     return InlineKeyboardMarkup(filas) if filas else None
 
 
@@ -988,12 +996,38 @@ async def cmd_novedades(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await _responder(update, resto)
 
 
+#: Lo que se contesta a /buscar sin texto. ForceReply abre el campo de escribir
+#: ya enfocado (la "ventanita") y cita este mensaje, asi que lo que llegue
+#: despues es la busqueda y no hace falta teclear "/buscar" delante.
+TEXTO_PEDIR = ("🔎 <b>¿Qué quieres buscar?</b>\n"
+               "Escribe el título y lo busco en Hispashare.")
+#: Lo que Telegram pone dentro del campo mientras no se escribe nada.
+PISTA_PEDIR = "Título, saga, actor…"
+
+
+async def _pedir_busqueda(mensaje) -> None:
+    """Pide el texto de la busqueda con la ventanita de Telegram (ForceReply)."""
+    if mensaje is None:
+        return
+    try:
+        await mensaje.reply_text(
+            TEXTO_PEDIR, parse_mode=ParseMode.HTML,
+            reply_markup=ForceReply(input_field_placeholder=PISTA_PEDIR))
+    except TelegramError as error:      # cliente viejo sin la pista, por ejemplo
+        LOG.warning("no pude pedir el texto de la busqueda: %s", error)
+
+
 async def cmd_buscar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/buscar: con texto busca y sin texto abre la ventanita para escribirlo."""
     consulta = " ".join(context.args or []).strip()
     if not consulta:
-        await update.effective_message.reply_text(
-            "Uso: <code>/buscar el nombre</code>", parse_mode=ParseMode.HTML)
+        await _pedir_busqueda(update.effective_message)
         return
+    await _buscar_en_hispashare(update, consulta)
+
+
+async def _buscar_en_hispashare(update: Update, consulta: str) -> None:
+    """/buscar <texto> y el texto suelto: pinta los resultados con sus botones."""
     aviso = await update.effective_message.reply_text("🔎 Buscando…")
     try:
         titulos = await asyncio.to_thread(hispashare.buscar, consulta)
@@ -1012,10 +1046,41 @@ async def cmd_buscar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     trozos = formato.trocear(texto)
     await aviso.edit_text(trozos[0], parse_mode=ParseMode.HTML,
                           disable_web_page_preview=True,
-                          reply_markup=_teclado_lista(elegidos))
+                          reply_markup=_teclado_lista(elegidos, buscar=True))
     _recordar_lista(update.effective_chat.id, aviso.message_id, elegidos, cabecera)
     for resto in trozos[1:]:
         await _responder(update, resto)
+
+
+def _busqueda_suelta(mensaje, context) -> bool:
+    """Si el texto suelto de un mensaje es una busqueda o es charla.
+
+    En privado cualquier mensaje vale. En un grupo solo si responde a un
+    mensaje del bot —el "¿Qué quieres buscar?" o una ficha—, porque si no el
+    bot contestaria a todo lo que se habla en el grupo.
+    """
+    if getattr(getattr(mensaje, "chat", None), "type", "") == "private":
+        return True
+    respuesta = getattr(mensaje, "reply_to_message", None)
+    autor = getattr(respuesta, "from_user", None)
+    yoid = getattr(getattr(context, "bot", None), "id", None)
+    return autor is not None and yoid is not None and autor.id == yoid
+
+
+async def cmd_texto(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Un mensaje de texto sin comando busca: el titulo tal cual, sin /buscar."""
+    mensaje = update.effective_message
+    consulta = (getattr(mensaje, "text", "") or "").strip()
+    if not consulta or not _busqueda_suelta(mensaje, context):
+        return
+    await _buscar_en_hispashare(update, consulta)
+
+
+async def cb_buscar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """El boton "🔎 Buscar otra" de los resultados: vuelve a pedir el texto."""
+    consulta = update.callback_query
+    await consulta.answer()
+    await _pedir_busqueda(getattr(consulta, "message", None))
 
 
 def _texto_filtros(chat: dict) -> str:
@@ -1848,10 +1913,15 @@ def main(argv=None) -> int:
     aplicacion.add_handler(CommandHandler("baja", cmd_baja))
     aplicacion.add_handler(CommandHandler("estado", cmd_estado))
     aplicacion.add_handler(CommandHandler("sondear", cmd_sondear))
+    # un texto sin comando tambien busca: /buscar a secas abre la ventanita y
+    # lo que se escriba despues llega por aqui, sin teclear el comando
+    aplicacion.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,
+                                          cmd_texto))
     # primero los botones con pattern (ficha, volver, submenu, capitulos y
     # confirmaciones) y al final el de añadir, que recibe todo lo demas
     aplicacion.add_handler(CallbackQueryHandler(cb_ficha, pattern=r"^f:"))
     aplicacion.add_handler(CallbackQueryHandler(cb_volver, pattern=r"^v$"))
+    aplicacion.add_handler(CallbackQueryHandler(cb_buscar, pattern=r"^b$"))
     aplicacion.add_handler(CallbackQueryHandler(cb_detalle, pattern=r"^d:"))
     aplicacion.add_handler(CallbackQueryHandler(cb_capitulos, pattern=r"^p:"))
     aplicacion.add_handler(CallbackQueryHandler(cb_confirmar, pattern=r"^(q|qt):"))
