@@ -140,6 +140,26 @@ Los resultados llevan **🔎 Buscar otra** al final del teclado, que vuelve a ab
 la ventanita sin subir al menú. El truco es que `ForceReply` cita el mensaje del
 bot, de ahí que baste con escribir.
 
+### Cuando el título no se escribe igual
+
+`q` de la API compara **literalmente**, comas y tildes incluidas: buscar `come
+reza ladra` no encuentra `Come, reza, ladra` (la ficha está guardada con las
+comas pegadas a la palabra). Para que eso no acabe en «Sin resultados», el bot
+prueba hasta tres veces y se queda con lo primero que suene:
+
+1. la consulta **tal cual** —si acierta, una sola petición, como siempre—;
+2. la misma con la **puntuación arreglada** (`come,reza,ladra` →
+   `come, reza, ladra`, que es como están los títulos);
+3. su **palabra más larga** (`ladra`), quedándose solo con las fichas que tienen
+   todas las palabras, sin importar el orden, las mayúsculas ni las tildes
+   (`anillos del senor` → *El señor de los anillos*). Si al final sobra alguna
+   palabra (un actor que no está en el título), se ofrecen igualmente las fichas
+   encontradas: mejor eso que nada.
+
+El coste máximo es de **tres peticiones** de cupo, y solo cuando las anteriores
+no han dado nada; si se escribe el título tal cual, sigue costando una. Los
+botones, la ficha y el resto del bot no cambian.
+
 ---
 
 ## Navegar por las fichas (sin perder el punto)
@@ -348,7 +368,7 @@ directorio: cada uno calcula la raíz del proyecto desde su propia ruta.
 | `prueba_entregas.py` | Agrupación de ficheros en releases, el texto de la ficha, el reenvío del último aviso al arrancar y los rechazos del \*arr (motivo traducido y ordenado por importancia —idioma y formatos incluidos— y títulos de rescate que conservan la cola del nombre, con los nombres de la ficha y sin que un `400` corte la cascada). |
 | `prueba_serie.py` | `Titulo.es_serie`: Radarr o Sonarr, temporada del alta y anotación del añadido. |
 | `prueba_capturar.py` | El menú de descargas: release entera, últimos N, elegir capítulo, solo alta, el `🔥` del aviso y la ayuda. |
-| `prueba_busqueda.py` | La búsqueda sin comando: `/buscar` a secas abre la ventanita (`ForceReply`), el texto suelto busca (y en un grupo solo si responde al bot), los resultados llevan «Buscar otra» y la ayuda lo cuenta. Sin red: `hispashare.buscar` se sustituye por un doble. |
+| `prueba_busqueda.py` | La búsqueda sin comando: `/buscar` a secas abre la ventanita (`ForceReply`), el texto suelto busca (y en un grupo solo si responde al bot), los resultados llevan «Buscar otra» y la ayuda lo cuenta. Además, la búsqueda tolerante con una API de mentira: sin comas, con la coma pegada, sin tildes y con el orden cambiado, y que no gaste más de tres peticiones. Sin red: `hispashare.buscar` y `hispashare._peticion` se sustituyen por dobles. |
 
 ---
 

@@ -17,7 +17,10 @@ conocer. Tres detalles que conviene tener presentes:
   (responde 404) y los parametros que no conoce los ignora en silencio, asi que
   una ficha suelta se pide por IMDb o por `q` (`por_id()`), y se cachea porque
   la vista de ficha se pagina. El nombre del fichero dentro del elink es la
-  unica fuente del ripper, de la temporada y de los episodios.
+  unica fuente del ripper, de la temporada y de los episodios. Y `q` compara
+  **literalmente**, comas incluidas ("come reza ladra" no encuentra "Come,
+  reza, ladra"), por eso `buscar()` reintenta con la puntuacion arreglada y con
+  la palabra mas larga antes de darse por vencida.
 
 Y ojo con las dos palabras, que la web usa con sentido propio:
 
@@ -34,6 +37,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -695,13 +699,91 @@ def recientes(paginas: int = 1, corte: datetime | None = None) -> list[Titulo]:
     return titulos
 
 
-def buscar(texto: str) -> list[Titulo]:
-    """/buscar: el mismo endpoint, con el parametro `q`."""
-    if not (texto or "").strip():
+#: Palabras que no distinguen un titulo: no cuentan en la comparacion ni valen
+#: como palabra clave de la busqueda.
+VACIAS = frozenset(
+    "el la lo los las un una uno unos unas de del al a ante con contra en "
+    "entre para por segun sin sobre y o e u que se su sus mi tu te le les "
+    "es son al the an of and to in".split())
+
+
+def _plano(texto: str) -> str:
+    """Minusculas, sin acentos y con la puntuacion hecha espacio."""
+    descompuesto = unicodedata.normalize("NFKD", texto or "")
+    sin_tildes = "".join(c for c in descompuesto if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[^0-9a-z]+", " ", sin_tildes.lower()).split())
+
+
+def _puntuacion(consulta: str) -> str:
+    """'come,reza :ladra' -> 'come, reza: ladra', o '' si no habia nada que arreglar.
+
+    Los titulos de la web llevan la coma pegada a la palabra y un espacio
+    detras ("Come, reza, ladra"), y `q` compara literalmente: escrito sin ese
+    espacio no encuentra nada.
+    """
+    arreglada = " ".join(re.sub(r"\s*([,;:!?])\s*", r"\1 ", consulta).split())
+    return arreglada if arreglada != consulta else ""
+
+
+def _palabra_clave(consulta: str) -> str:
+    """La palabra que mas distingue: la mas larga que no sea de relleno."""
+    palabras = [p for p in re.split(r"[^0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+", consulta) if p]
+    utiles = [p for p in palabras if len(p) > 2 and _plano(p) not in VACIAS]
+    if not utiles:
+        return ""
+    return max(utiles, key=len)
+
+
+def _encaja(titulo: Titulo, consulta: str) -> bool:
+    """Si estan todas las palabras de la consulta en el titulo (o el original)."""
+    buscadas = [p for p in _plano(consulta).split() if p not in VACIAS]
+    if not buscadas:
+        return False
+    heno = set(_plano(f"{titulo.nombre} {titulo.original}").split())
+    return all(palabra in heno for palabra in buscadas)
+
+
+def buscar(texto: str, maximo: int = 3) -> list[Titulo]:
+    """/buscar: el mismo endpoint, con el parametro `q`.
+
+    `q` compara literalmente, comas incluidas: "come reza ladra" no encuentra
+    "Come, reza, ladra". Asi que si la consulta tal cual no devuelve nada se
+    prueba con la puntuacion arreglada y despues con su palabra mas larga,
+    quedandose con las fichas que tienen todas las palabras (el titulo o el
+    original, sin acentos ni mayusculas). Cuesta como mucho `maximo` peticiones
+    del cupo, y solo las que hacen falta: con la primera acertando, una.
+    """
+    consulta = " ".join((texto or "").split())
+    if not consulta:
         return []
-    datos = _peticion("/titles", q=texto.strip(), sort_by="updated_at",
-                      sort_order="desc")
-    return _titulos(datos)
+
+    gastadas = 0
+
+    def pedir(termino: str) -> list[Titulo]:
+        nonlocal gastadas
+        gastadas += 1
+        datos = _peticion("/titles", q=termino, sort_by="updated_at",
+                          sort_order="desc")
+        return _titulos(datos)
+
+    titulos = pedir(consulta)
+    if titulos:
+        return titulos
+
+    arreglada = _puntuacion(consulta)
+    if arreglada and gastadas < maximo:
+        titulos = pedir(arreglada)
+        if titulos:
+            return titulos
+
+    clave = _palabra_clave(consulta)
+    if not clave or _plano(clave) == _plano(consulta) or gastadas >= maximo:
+        return []
+    titulos = pedir(clave)
+    if not titulos:
+        return []
+    # mejor una ficha con una palabra que nada, aunque no cuadre del todo
+    return [titulo for titulo in titulos if _encaja(titulo, consulta)] or titulos
 
 
 def por_imdb(imdb_id: str) -> Titulo | None:

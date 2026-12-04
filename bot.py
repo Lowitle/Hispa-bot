@@ -81,7 +81,7 @@ import hispashare                                                       # noqa: 
 import novedades                                                        # noqa: E402
 
 LOG = logging.getLogger("hispabot")
-VERSION = "1.5"      # 1.5: /buscar abre la ventanita y el texto suelto busca
+VERSION = "1.6"      # 1.6: /buscar acierta sin comas, sin tildes y con otro orden
 
 
 def _entero(nombre: str, defecto: int) -> int:
@@ -1035,8 +1035,10 @@ async def _buscar_en_hispashare(update: Update, consulta: str) -> None:
         await aviso.edit_text(f"⚠️ {error}")
         return
     if not titulos:
-        await aviso.edit_text(f"Sin resultados para «{formato.esc(consulta)}».",
-                              parse_mode=ParseMode.HTML)
+        await aviso.edit_text(
+            f"Sin resultados para «{formato.esc(consulta)}».\n"
+            "Prueba con menos palabras: con una o dos del título suele bastar.",
+            parse_mode=ParseMode.HTML)
         return
     elegidos = titulos[:10]
     for titulo in elegidos:
