@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import html
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from dotenv import load_dotenv
 
@@ -53,6 +53,8 @@ LIMITE_TEXTO = 4096
 RELEASES_EN_EL_PIE = 1
 #: La sinopsis se recorta aqui: la ficha tiene que caber en el pie de la foto.
 SINOPSIS_MAX = 420
+#: Lo que se enseña de cada comentario en el aviso (el resto, en la ficha).
+COMENTARIO_MAX = 460
 
 NOMBRES_TIPO = {
     "movie": "Película",
@@ -502,6 +504,101 @@ def resumen(titulos, cabecera: str = "🆕 <b>Últimas novedades</b>") -> str:
     return "\n".join(lineas)
 
 
+def enlace_ficha(title_id: int) -> str:
+    """La URL publica de una ficha (la misma que `hispashare.Titulo.enlace`)."""
+    return f"https://www.hispashare.org/?view=title&id={int(title_id)}"
+
+
+def _fecha_corta(valor) -> str:
+    """'2026-05-12' (lo que guarda la base) -> '12/05/2026'."""
+    texto = str(valor or "")
+    try:
+        return date.fromisoformat(texto).strftime("%d/%m/%Y")
+    except ValueError:
+        return texto
+
+
+def _cuerpo_comentario(texto, tope: int = COMENTARIO_MAX) -> str:
+    """El texto de un comentario, en una linea y recortado por el final."""
+    limpio = " ".join(str(texto or "").split())
+    if len(limpio) > tope:
+        corte = limpio.rfind(" ", 0, tope)
+        limpio = limpio[:corte if corte > tope // 2 else tope].rstrip() + "…"
+    return esc(limpio)
+
+
+def comentarios_nuevos(ficha: str, comentarios, maximo: int = 3) -> str:
+    """El aviso de comentarios nuevos de una ficha.
+
+    `comentarios` son las filas de la tabla (dicts con `autor`, `fecha`,
+    `votos`, `texto` y `responde_a`), del mas viejo al mas nuevo. Se
+    enseñan los `maximo` primeros y se dice cuantos quedan: el aviso es un
+    empujon para ir a la ficha, no el hilo entero. Las respuestas de la web
+    llevan `responde_a` (el autor al que contestan) y salen con su `↳`.
+    """
+    total = len(comentarios)
+    if not total:
+        return ""
+    cabeza = ("💬 <b>1 comentario nuevo</b>" if total == 1
+              else f"💬 <b>{total} comentarios nuevos</b>")
+    if ficha:
+        cabeza += f" en <b>{esc(ficha)}</b>"
+    lineas = [cabeza, ""]
+    for fila in comentarios[:maximo]:
+        autor = esc(fila.get("autor") or "alguien")
+        responde = str(fila.get("responde_a") or "")
+        datos = [d for d in (_fecha_corta(fila.get("fecha")),
+                             (f"{int(fila['votos']):+d}"
+                              if int(fila.get("votos") or 0) else "")) if d]
+        cabecera = (f"<b>{autor}</b> ↳ respuesta a <b>{esc(responde)}</b>"
+                    if responde else f"<b>{autor}</b>")
+        lineas.append(f"{cabecera} · {' · '.join(datos)}"
+                      if datos else cabecera)
+        lineas.append(_cuerpo_comentario(fila.get("texto")))
+        lineas.append("")
+    if total > maximo:
+        lineas.append(f"<i>… y {total - maximo} más en la ficha.</i>")
+    else:
+        lineas.pop()
+    return "\n".join(lineas)
+
+
+def seguidas(fichas, sesion: str = "") -> str:
+    """La lista de /comentarios: cada ficha seguida y lo que se ha leido.
+
+    `sesion` es como esta la cuenta de la web (`comentarios.sesion_web()`): sin
+    sesion no llegan las respuestas de los comentarios, y eso hay que poder
+    verlo desde el propio comando.
+    """
+    cuenta = (f"\n\n<i>Web: {esc(sesion)}</i>" if sesion else "")
+    if not fichas:
+        return ("👀 <b>No sigues ninguna ficha.</b>\n\n"
+                "Abre una ficha y pulsa <b>👀 Seguir comentarios</b>: el bot "
+                "mirará sus comentarios cada poco y te avisará de los nuevos, "
+                "sin gastar cupo de la API." + cuenta)
+    lineas = [f"👀 <b>Fichas seguidas</b> ({len(fichas)})", ""]
+    for numero, fila in enumerate(fichas, 1):
+        nombre = fila.get("nombre") or fila.get("titulo") or "ficha"
+        url = enlace_ficha(fila["title_id"])
+        enlace = f'<a href="{url}">{esc(nombre)}</a>'
+        # el nombre guardado al seguir ya lleva el año ("Pulp Fiction (1994)")
+        if fila.get("anyo") and f"({fila['anyo']})" not in nombre:
+            enlace += f" ({fila['anyo']})"
+        total = int(fila.get("total") or 0)
+        detalles = [f"{total} comentario{'s' if total != 1 else ''}"
+                    if total else "sin comentarios todavía"]
+        if fila.get("ultimo"):
+            detalles.append(f"último {_fecha_corta(fila['ultimo'])}")
+        lineas.append(f"{numero}. {enlace}")
+        lineas.append(f"     {' · '.join(detalles)}")
+    lineas.append("")
+    lineas.append("<i>El botón «👀 Seguir comentarios» de una ficha lo activa o "
+                  "lo quita; /comentarios off ID deja de seguir una.</i>")
+    if sesion:
+        lineas.append(f"<i>Web: {esc(sesion)}</i>")
+    return "\n".join(lineas)
+
+
 def ayuda() -> str:
     return (
         "<b>Bot de novedades de Hispashare</b>\n"
@@ -516,6 +613,7 @@ def ayuda() -> str:
         "/suscribir — activar los avisos en este chat\n"
         "/baja — dejar de recibir avisos\n"
         "/estado — cupo de la API, base de datos y estado de los *arr\n"
+        "/comentarios — fichas cuyos comentarios sigues\n"
         "/sondear — mirar novedades ahora mismo\n\n"
         "<b>Filtros</b>\n"
         "/filtrar tipo pelis,series,docus\n"
@@ -554,6 +652,16 @@ def ayuda() -> str:
         "último botón abre la web y <b>‹ Volver</b> devuelve al aviso o a la "
         "lista de donde se salió. En /novedades y /buscar, cada resultado "
         "lleva su botón para abrir la ficha igual.\n\n"
+        "<b>Comentarios</b>\n"
+        "Cada ficha lleva <b>👀 Seguir comentarios</b>. El bot mira de vez en "
+        "cuando los comentarios de las fichas que sigues —en la web, no en la "
+        "API: no gasta cupo— y avisa de los nuevos con el autor, la fecha, los "
+        "votos y el texto, y al pie <b>Ver ficha completa</b>, <b>💬 Ver en "
+        "Hispashare</b> y los botones <b>👀 Seguir comentarios</b> / <b>🔕 Dejar "
+        "de seguir los comentarios</b>. La primera "
+        "vuelta apunta lo que ya había sin avisar, y /comentarios lista lo que "
+        "sigues, mira ahora (<code>/comentarios mirar</code>) y deja de seguir "
+        "una con <code>/comentarios off ID</code>.\n\n"
         "Una <b>release</b> es un bloque de hispashare: misma calidad, mismos "
         "codecs y mismo ripper. Su botón encarga la release entera —los ocho "
         "capítulos de la temporada, no uno por botón— y en la notificación hay "

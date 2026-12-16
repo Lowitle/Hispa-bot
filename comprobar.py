@@ -78,6 +78,18 @@ def entorno() -> None:
         mal("falta TELEGRAM_BOT_TOKEN")
     if not _variable("HISPASHARE_API_TOKEN"):
         mal("falta HISPASHARE_API_TOKEN")
+    # la cuenta de la web es opcional, pero a medias no vale: sin las dos
+    # variables no se puede entrar y las respuestas de los comentarios no llegan
+    usuario = _variable("HISPASHARE_WEB_USUARIO")
+    clave = _variable("HISPASHARE_WEB_CLAVE")
+    if usuario and clave:
+        bien(f"cuenta de la web: {usuario} (con respuestas en los comentarios)")
+    elif usuario or clave:
+        mal("HISPASHARE_WEB_USUARIO y HISPASHARE_WEB_CLAVE van juntas: "
+            "pon las dos o ninguna")
+    else:
+        aviso("sin cuenta de la web: los comentarios se leen de invitado "
+              "(sin las respuestas)")
     pistas = {
         "telegram": "pip install -r requirements.txt",
         "curl_cffi": "pip install -r requirements.txt",

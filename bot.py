@@ -76,12 +76,19 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,    
 
 import almacen                                                          # noqa: E402
 import arr                                                              # noqa: E402
+import comentarios                                                      # noqa: E402
 import formato                                                          # noqa: E402
 import hispashare                                                       # noqa: E402
 import novedades                                                        # noqa: E402
 
+# La API manda `imdb_score` roto en algunas fichas (236585, 22042...: votos, no
+# notas), asi que hispashare pregunta la nota buena por este gancho: la lee de
+# la ficha de la web con la misma sesion que ya se usa para los comentarios.
+hispashare.NOTA_WEB = comentarios.nota
+
 LOG = logging.getLogger("hispabot")
-VERSION = "1.7"      # 1.7: /buscar pone la coma de las listas y no rellena con lo que no encaja
+VERSION = "1.8"      # 1.8: comentarios seguidos a mano (con login para responder)
+                     # y la nota de la web si la API la manda rota (236585...)
 
 
 def _entero(nombre: str, defecto: int) -> int:
@@ -103,12 +110,25 @@ POLL_MINUTOS = max(1, _entero("POLL_MINUTOS", 15))
 PAGINAS = max(1, _entero("PAGINAS", 2))
 SEMILLA = max(0, _entero("SEMILLA_NOTIFICAR", 3))
 ESPERA_ENVIO = max(0.0, float(os.getenv("ESPERA_ENVIO") or 1.2))
+#: Segundos que se espera a Telegram por peticion. La libreria trae 5, y mandar
+#: una ficha con la portada por URL (Telegram se baja el la imagen) puede tardar
+#: mas: si se corta, el aviso se pierde (los ficheros ya quedaron apuntados).
+TELEGRAM_TIMEOUT = max(5, _entero("TELEGRAM_TIMEOUT", 30))
 #: Al arrancar, reenviar el ultimo aviso: asi se ven los botones nuevos sin
 #: esperar a la siguiente novedad (0 = no reenviar nada).
 AVISO_REINICIO = _si("AVISO_REINICIO", True)
 #: Minutos minimos entre dos reenvios de arranque, para que un reinicio doble
 #: (o una caida en bucle) no repita la misma ficha.
 REINICIO_ESPERA = max(0, _entero("AVISO_REINICIO_MIN", 10))
+#: Cada cuantos minutos se mira una tanda de fichas seguidas (0 = no mirar).
+#: Es la web, no la API: no gasta cupo, solo cortesia.
+COMENTARIOS_MINUTOS = max(0, _entero("COMENTARIOS_MINUTOS", 10))
+#: Cuantas fichas se miran por tanda: cada una es una peticion a la web.
+COMENTARIOS_TANDA = max(1, _entero("COMENTARIOS_POR_TANDA", 4))
+#: Tope de fichas seguidas: la rotacion se hace mas lenta con cada una.
+COMENTARIOS_MAX = max(1, _entero("COMENTARIOS_MAX", 40))
+#: Comentarios que enseña un aviso (el resto, en la ficha).
+COMENTARIOS_AVISO = max(1, _entero("COMENTARIOS_POR_AVISO", 3))
 
 
 # --- deteccion (sin Telegram, para poder probarla desde consola) ------------
@@ -435,6 +455,31 @@ def _anunciados(titulo, ficheros) -> list[tuple]:
     return anunciados
 
 
+def _texto_seguir(title_id: int) -> str:
+    """La etiqueta del botón de comentarios, según si la ficha se sigue.
+
+    El seguimiento es global (no por chat): el bot mira la ficha una vez y el
+    aviso va a todos los chats con avisos. Un chat que no quiera comentarios
+    tiene /baja; lo que no tendría sentido es mirar la misma ficha dos veces
+    porque la sigan dos chats.
+    """
+    return ("🔕 Dejar de seguir los comentarios" if almacen.sigue(title_id)
+            else "👀 Seguir comentarios")
+
+
+def _boton_seguir(title_id: int, pagina: int = -1) -> InlineKeyboardButton:
+    """El botón de seguir/dejar de seguir, con la página de la ficha a cuestas.
+
+    `pagina` es la de la ficha que se está viendo (para repintarla en el sitio
+    al pulsar) o -1 cuando el botón va en el aviso de comentarios, que no es
+    una ficha y solo cambia su teclado.
+    """
+    accion = "off" if almacen.sigue(title_id) else "on"
+    datos = f"c:{accion}:{int(title_id)}:{int(pagina)}"
+    return InlineKeyboardButton(_texto_seguir(title_id)[:64],
+                                callback_data=datos)
+
+
 def _teclado(titulo, ficheros, total: int = 0) -> InlineKeyboardMarkup:
     """La notificacion de una novedad: pedirla, ver la ficha y abrir la web.
 
@@ -475,9 +520,9 @@ def _teclado(titulo, ficheros, total: int = 0) -> InlineKeyboardMarkup:
         etiqueta = f"{ICONO_FICHA} Ver ficha completa"
     filas.append([InlineKeyboardButton(etiqueta[:64],
                                        callback_data=f"f:{titulo.id}")])
+    filas.append([_boton_seguir(titulo.id)])
     filas.append([InlineKeyboardButton("🔗 Ver en Hispashare", url=titulo.enlace)])
     return InlineKeyboardMarkup(filas)
-
 
 
 def _distintivo(release, hueco: int) -> str:
@@ -546,6 +591,7 @@ def _teclado_ficha(titulo, releases, pagina: int, paginas: int,
         texto = ("‹ Volver a la notificación" if volver == "aviso"
                  else "‹ Volver a la lista")
         filas.append([InlineKeyboardButton(texto, callback_data="v")])
+    filas.append([_boton_seguir(titulo.id, pagina)])
     filas.append([InlineKeyboardButton("🔗 Ver en Hispashare", url=titulo.enlace)])
     return InlineKeyboardMarkup(filas)
 
@@ -937,6 +983,153 @@ async def _sonda(context: ContextTypes.DEFAULT_TYPE) -> None:
         LOG.exception("la pasada fallo de forma inesperada")
 
 
+# --- comentarios: mirar las fichas seguidas y avisar de lo nuevo -------------
+def _teclado_comentarios(title_id: int) -> InlineKeyboardMarkup:
+    """Los botones del aviso de comentarios: la ficha, la web y seguir o no."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"{ICONO_FICHA} Ver ficha completa",
+                              callback_data=f"f:{int(title_id)}")],
+        [InlineKeyboardButton("💬 Ver en Hispashare",
+                              url=formato.enlace_ficha(title_id))],
+        [_boton_seguir(title_id, -1)],
+    ])
+
+
+def _con_anyo(nombre: str, anyo) -> str:
+    """'Black Clover (2017)': el nombre con el año, pero sin repetirlo.
+
+    La API a veces ya bautiza la ficha con el año dentro (`Scrubs (2026)
+    (Temporadas 1-2)`) y `seguidas.nombre` se guarda ya compuesto, asi que el
+    año se pega solo si no aparece como numero suelto: si no, el aviso diria
+    `Black Clover (2017) (2017)`.
+    """
+    nombre = str(nombre or "").strip()
+    if not nombre or not anyo:
+        return nombre
+    if re.search(rf"(?<!\d){int(anyo)}(?!\d)", nombre):
+        return nombre
+    return f"{nombre} ({anyo})"
+
+
+def _nombre_de_ficha(title_id: int) -> str:
+    """'Pulp Fiction (1994)': el nombre que se guarda al seguir una ficha.
+
+    Sale de la memoria (la ficha que se acaba de abrir) o de la base; si no
+    hay ni una cosa ni otra, vacio: el aviso dice "comentarios nuevos" y
+    punto, y el nombre se rellena en la siguiente pasada.
+    """
+    titulo = _FICHAS.get(int(title_id))
+    if titulo is not None:
+        return _con_anyo(titulo.nombre_base, titulo.anyo)
+    guardada = almacen.ficha(int(title_id)) or {}
+    return _con_anyo(guardada.get("nombre") or "", guardada.get("anyo"))
+
+
+def _ficha_del_aviso(fila: dict) -> str:
+    """El nombre de la ficha de un comentario guardado (con el año, si lo hay).
+
+    `ficha` es el nombre de `seguidas` (ya compuesto: `Black Clover (2017)`) o,
+    si a esa ficha no se le apunto nombre, el de `titulos`, que a veces no lleva
+    año: por eso se pasa por `_con_anyo()`.
+    """
+    return _con_anyo(fila.get("ficha") or "", fila.get("anyo"))
+
+
+async def _avisar_comentarios(app) -> int:
+    """Un aviso por ficha con los comentarios pendientes, a cada chat activo.
+
+    Se agrupa por ficha: si alguien comenta cinco veces entre dos tandas, llega
+    un mensaje con los cinco, no cinco mensajes. Los que no llegan a ningun
+    chat se quedan pendientes y se reintentan en la siguiente tanda.
+    """
+    pendientes = await asyncio.to_thread(almacen.comentarios_pendientes)
+    if not pendientes:
+        return 0
+    por_ficha: dict[int, list[dict]] = {}
+    for fila in pendientes:
+        por_ficha.setdefault(int(fila["title_id"]), []).append(fila)
+    enviados = 0
+    for title_id, filas in por_ficha.items():
+        filas.sort(key=lambda fila: int(fila["comment_id"]))
+        texto = formato.comentarios_nuevos(_ficha_del_aviso(filas[0]), filas,
+                                           COMENTARIOS_AVISO)
+        teclado = _teclado_comentarios(title_id)
+        mandados = 0
+        for chat in almacen.activos():
+            try:
+                await app.bot.send_message(
+                    chat_id=int(chat["chat_id"]), text=texto,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True, reply_markup=teclado)
+            except Forbidden:
+                almacen.guardar(chat["chat_id"], activo=0)
+                LOG.warning("el chat %s ha bloqueado el bot: avisos "
+                            "desactivados", chat["chat_id"])
+                continue
+            except TelegramError as error:
+                LOG.warning("no pude avisar al chat %s de los comentarios: %s",
+                            chat["chat_id"], error)
+                continue
+            mandados += 1
+            await asyncio.sleep(ESPERA_ENVIO)
+        if mandados:
+            await asyncio.to_thread(
+                almacen.marcar_avisados,
+                [int(fila["comment_id"]) for fila in filas])
+            enviados += mandados
+    return enviados
+
+
+async def _sondear_comentarios(app=None, avisar: bool = True) -> dict:
+    """Mira los comentarios de la tanda de fichas seguidas que toca.
+
+    `almacen.seguidas()` pone delante las que hace mas tiempo que no se miran,
+    asi que con mas fichas que hueco en una tanda la rotacion va pasando por
+    todas. La primera vuelta de una ficha recien seguida apunta el historico en
+    silencio: avisar de los catorce comentarios viejos de una pelicula de 1994
+    al pulsar el boton no es un aviso, es una inundacion.
+    """
+    fichas = (await asyncio.to_thread(almacen.seguidas))[:COMENTARIOS_TANDA]
+    resumen = {"fichas": len(fichas), "nuevos": 0, "avisos": 0, "errores": 0}
+    for fila in fichas:
+        title_id = int(fila["title_id"])
+        primera = int(fila.get("comentario") or -1) < 0
+        try:
+            lista = await asyncio.to_thread(comentarios.pedir, title_id)
+        except comentarios.ErrorComentarios as error:
+            # la linea base se queda como estaba (no hay nada que apuntar) y la
+            # ficha pasa al final de la rotacion, para no atascar la tanda
+            resumen["errores"] += 1
+            LOG.warning("comentarios de la ficha %s: %s", title_id, error)
+            await asyncio.to_thread(almacen.marcar_chequeo, title_id, False)
+            continue
+        nuevos = await asyncio.to_thread(almacen.apuntar_comentarios, lista,
+                                         avisados=primera)
+        if not lista:
+            # sin comentarios no hay historico que apuntar (la funcion no toca
+            # la ficha): la rotacion avanza a mano y, en la primera vuelta, se
+            # fija la linea base
+            await asyncio.to_thread(almacen.marcar_chequeo, title_id, primera)
+        resumen["nuevos"] += len(nuevos)
+    if fichas:
+        almacen.fijar_estado("ultima_tanda", almacen.ahora())
+    if avisar and app is not None:
+        resumen["avisos"] = await _avisar_comentarios(app)
+    return resumen
+
+
+async def _tanda_comentarios(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Trabajo periodico: una tanda de comentarios y a callar."""
+    try:
+        resumen = await _sondear_comentarios(context.application)
+        if resumen["nuevos"] or resumen["errores"]:
+            LOG.info("comentarios: %s ficha(s) miradas, %s nuevo(s), %s "
+                     "aviso(s), %s error(es)", resumen["fichas"],
+                     resumen["nuevos"], resumen["avisos"], resumen["errores"])
+    except Exception:                               # noqa: BLE001
+        LOG.exception("la tanda de comentarios fallo de forma inesperada")
+
+
 # --- comandos ---------------------------------------------------------------
 def _nombre_chat(update: Update) -> str:
     chat = update.effective_chat
@@ -1195,6 +1388,7 @@ async def cmd_estado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     chats, activos = almacen.total_chats()
     marcador = almacen.marcador()
     ultima = almacen.leer_estado("ultima_pasada")
+    tanda = almacen.leer_estado("ultima_tanda")
     servicios = await asyncio.to_thread(arr.resumen)
     lineas = [
         f"<b>⚙️ Estado del bot v{VERSION}</b>",
@@ -1204,6 +1398,13 @@ async def cmd_estado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"Base de datos: {cuentas.get('titulos', 0)} fichas · "
         f"{cuentas.get('ficheros', 0)} ficheros",
         f"Chats con avisos: {activos} de {chats}",
+        f"Comentarios: {cuentas.get('seguidas', 0)} ficha(s) seguidas · "
+        f"{cuentas.get('comentarios', 0)} comentario(s) guardados",
+        f"Web: {formato.esc(comentarios.sesion_web())}",
+        (f"Tanda de comentarios: {COMENTARIOS_TANDA} ficha(s) cada "
+         f"{COMENTARIOS_MINUTOS} min · última: {formato.fecha_hora(tanda)}"
+         if COMENTARIOS_MINUTOS else
+         "Tanda de comentarios: apagada (<code>COMENTARIOS_MINUTOS=0</code>)"),
         f"Sondeo: cada {POLL_MINUTOS} min · {PAGINAS} página(s) · "
         f"semilla {SEMILLA}",
         "",
@@ -1240,6 +1441,39 @@ async def cmd_sondear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await aviso.edit_text(f"🛰️ {nota}\n\n<i>{resumen['ficheros']} fichero(s) "
                           f"nuevo(s) en {resumen['titulos']} ficha(s).</i>",
                           parse_mode=ParseMode.HTML)
+
+
+async def cmd_comentarios(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/comentarios: las fichas seguidas; `off ID` deja de seguir y `mirar` mira ya."""
+    argumentos = [argumento.strip().lower() for argumento in context.args or []]
+    if argumentos and argumentos[0] in ("off", "quitar", "dejar"):
+        if len(argumentos) < 2 or not argumentos[1].isdigit():
+            await _responder(update, "Uso: <code>/comentarios off ID</code> — el "
+                             "ID sale en el enlace de la ficha "
+                             "(<code>?view=title&amp;id=<b>483</b></code>).")
+            return
+        estaba = await asyncio.to_thread(almacen.dejar_de_seguir,
+                                         int(argumentos[1]))
+        await _responder(update, "🔕 Ya no sigo los comentarios de esa ficha."
+                         if estaba else "Esa ficha no estaba en la lista.")
+        return
+    if argumentos and argumentos[0] in ("mirar", "ahora", "sondear"):
+        aviso = await update.effective_message.reply_text(
+            "💬 Mirando los comentarios de las fichas que sigues…")
+        resumen = await _sondear_comentarios(context.application)
+        if not resumen["fichas"]:
+            await aviso.edit_text("👀 No sigues ninguna ficha todavía.")
+            return
+        nota = (f"💬 {resumen['fichas']} ficha(s) miradas · "
+                f"{resumen['nuevos']} comentario(s) nuevo(s) · "
+                f"{resumen['avisos']} aviso(s) enviado(s).")
+        if resumen["errores"]:
+            nota += f"\n⚠️ {resumen['errores']} ficha(s) no se pudieron leer."
+        await aviso.edit_text(nota)
+        return
+    fichas = await asyncio.to_thread(almacen.seguidas)
+    sesion = comentarios.sesion_web()
+    await _responder(update, formato.seguidas(fichas, sesion))
 
 
 # --- botones: añadir a Radarr / Sonarr y abrir la ficha ----------------------
@@ -1359,6 +1593,28 @@ async def _ficha_de(title_id: int):
     return titulo, ""
 
 
+async def _pintar_ficha(consulta, title_id: int, pagina: int) -> None:
+    """Pinta (o repinta) la ficha completa en el mensaje del botón.
+
+    Lo usan «🔵 Ver ficha completa», el paso de página y el botón de
+    comentarios: seguir o dejar de seguir una ficha cambia la etiqueta de su
+    botón, así que la ficha se vuelve a pintar en su sitio, sin mandar nada.
+    """
+    titulo, error = await _ficha_de(title_id)
+    if titulo is None:
+        await consulta.answer(error or "No encuentro esa ficha.", show_alert=True)
+        return
+    releases = _releases_de_la_ficha(titulo)
+    paginas = formato.ficha_completa(
+        titulo, releases, _CABECERAS.get(title_id, ""),
+        limite=_limite_de(getattr(consulta, "message", None)))
+    pagina = max(0, min(pagina, len(paginas) - 1))
+    texto, en_pagina = paginas[pagina]
+    await _editar(consulta, texto,
+                  _teclado_ficha(titulo, en_pagina, pagina, len(paginas),
+                                 volver=_vuelta_de(consulta)))
+
+
 async def cb_ficha(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Abre (o pasa de pagina) la ficha completa reescribiendo el mensaje."""
     consulta = update.callback_query
@@ -1370,20 +1626,73 @@ async def cb_ficha(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await consulta.answer("Ese botón ya no vale; pide /novedades otra vez.",
                               show_alert=True)
         return
-    titulo, error = await _ficha_de(title_id)
-    if titulo is None:
-        await consulta.answer(error or "No encuentro esa ficha.", show_alert=True)
-        return
-    releases = _releases_de_la_ficha(titulo)
-    paginas = formato.ficha_completa(
-        titulo, releases, _CABECERAS.get(title_id, ""),
-        limite=_limite_de(getattr(consulta, "message", None)))
-    pagina = max(0, min(pagina, len(paginas) - 1))
-    texto, en_pagina = paginas[pagina]
     await consulta.answer()
-    await _editar(consulta, texto,
-                  _teclado_ficha(titulo, en_pagina, pagina, len(paginas),
-                                 volver=_vuelta_de(consulta)))
+    await _pintar_ficha(consulta, title_id, pagina)
+
+
+async def _repintar_teclado(consulta, title_id: int) -> None:
+    """Cambia solo los botones de un aviso (no el texto) al seguir una ficha.
+
+    En una notificación se reconstruye su teclado con los ficheros que anunció
+    (`_VOLVER` los guardó) y en el aviso de comentarios se repinta el suyo, que
+    es corto: así el botón dice lo que toca sin reenviar el mensaje.
+    """
+    vuelta = _VOLVER.get(_clave_mensaje(consulta))
+    titulo = _FICHAS.get(title_id)
+    if vuelta and vuelta[0] == "aviso" and titulo is not None:
+        hashes = set(vuelta[2])
+        ficheros = [fichero for fichero in titulo.ficheros
+                    if fichero.hash in hashes]
+        teclado = _teclado(titulo, ficheros or titulo.ficheros[:1],
+                           len(_releases_de_la_ficha(titulo)))
+    else:
+        teclado = _teclado_comentarios(title_id)
+    try:
+        await consulta.edit_message_reply_markup(reply_markup=teclado)
+    except BadRequest as error:
+        if "not modified" not in str(error).lower():
+            LOG.warning("no pude repintar los botones de la ficha %s: %s",
+                        title_id, error)
+
+
+async def cb_seguir(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """👀 Seguir / 🔕 Dejar de seguir los comentarios de una ficha.
+
+    El botón va en la notificación, en la ficha y en el aviso de comentarios, y
+    su callback lleva la página: en la ficha se repinta entera (el botón cambia
+    de etiqueta y se queda donde estaba) y en un aviso solo cambian los
+    botones. Seguir una ficha no mira nada todavía: la primera vuelta apunta lo
+    que ya hay en silencio y a partir de ahí se avisa de lo nuevo.
+    """
+    consulta = update.callback_query
+    if consulta is None:
+        return
+    try:
+        _, accion, texto_id, texto_pagina = (consulta.data or "").split(":")
+        title_id, pagina = int(texto_id), int(texto_pagina)
+    except ValueError:
+        await consulta.answer("Ese botón ya no vale; pide /novedades otra vez.",
+                              show_alert=True)
+        return
+    if accion == "on":
+        if (not almacen.sigue(title_id)
+                and almacen.total_seguidas() >= COMENTARIOS_MAX):
+            await consulta.answer(
+                f"Ya sigues {COMENTARIOS_MAX} fichas, que es el tope: deja de "
+                "seguir alguna con /comentarios.", show_alert=True)
+            return
+        nuevo = await asyncio.to_thread(almacen.seguir, title_id,
+                                        _nombre_de_ficha(title_id))
+        await consulta.answer("👀 Te aviso de los comentarios nuevos."
+                              if nuevo else "Ya seguías esta ficha.")
+    else:
+        estaba = await asyncio.to_thread(almacen.dejar_de_seguir, title_id)
+        await consulta.answer("🔕 Ya no sigo los comentarios de esta ficha."
+                              if estaba else "Esta ficha no estaba seguida.")
+    if pagina >= 0:
+        await _pintar_ficha(consulta, title_id, pagina)
+    else:
+        await _repintar_teclado(consulta, title_id)
 
 
 async def _volver_al_aviso(consulta, title_id: int, hashes) -> None:
@@ -1803,6 +2112,7 @@ async def _arranque(app: Application) -> None:
             BotCommand("baja", "dejar de recibir avisos"),
             BotCommand("estado", "cupo, base de datos y Radarr/Sonarr"),
             BotCommand("sondear", "mirar novedades ahora mismo"),
+            BotCommand("comentarios", "fichas seguidas y sus comentarios"),
             BotCommand("ayuda", "qué hace el bot y cómo se usa"),
         ])
     except TelegramError as error:
@@ -1901,7 +2211,11 @@ def main(argv=None) -> int:
         LOG.warning("sin HISPASHARE_API_TOKEN la API rechazará las peticiones")
 
     almacen.iniciar()
-    aplicacion = Application.builder().token(TOKEN).post_init(_arranque).build()
+    aplicacion = (Application.builder().token(TOKEN)
+                  .read_timeout(TELEGRAM_TIMEOUT)
+                  .write_timeout(TELEGRAM_TIMEOUT)
+                  .connect_timeout(TELEGRAM_TIMEOUT)
+                  .post_init(_arranque).build())
     if aplicacion.job_queue is None:
         LOG.error("falta el extra job-queue: "
                   "pip install \"python-telegram-bot[job-queue]\"")
@@ -1915,6 +2229,7 @@ def main(argv=None) -> int:
     aplicacion.add_handler(CommandHandler("baja", cmd_baja))
     aplicacion.add_handler(CommandHandler("estado", cmd_estado))
     aplicacion.add_handler(CommandHandler("sondear", cmd_sondear))
+    aplicacion.add_handler(CommandHandler("comentarios", cmd_comentarios))
     # un texto sin comando tambien busca: /buscar a secas abre la ventanita y
     # lo que se escriba despues llega por aqui, sin teclear el comando
     aplicacion.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,
@@ -1927,11 +2242,20 @@ def main(argv=None) -> int:
     aplicacion.add_handler(CallbackQueryHandler(cb_detalle, pattern=r"^d:"))
     aplicacion.add_handler(CallbackQueryHandler(cb_capitulos, pattern=r"^p:"))
     aplicacion.add_handler(CallbackQueryHandler(cb_confirmar, pattern=r"^(q|qt):"))
+    aplicacion.add_handler(CallbackQueryHandler(cb_seguir, pattern=r"^c:"))
     aplicacion.add_handler(CallbackQueryHandler(cb_anadir))
 
     aplicacion.job_queue.run_repeating(_sonda, interval=POLL_MINUTOS * 60, first=15)
     LOG.info("sondeo cada %s min sobre %s página(s) · Ctrl+C para parar",
              POLL_MINUTOS, PAGINAS)
+    if COMENTARIOS_MINUTOS and COMENTARIOS_TANDA:
+        aplicacion.job_queue.run_repeating(
+            _tanda_comentarios, interval=COMENTARIOS_MINUTOS * 60,
+            first=COMENTARIOS_MINUTOS * 60 // 2)
+        LOG.info("comentarios: %s ficha(s) cada %s min",
+                 COMENTARIOS_TANDA, COMENTARIOS_MINUTOS)
+    else:
+        LOG.info("comentarios: sondeo apagado (COMENTARIOS_MINUTOS)")
     aplicacion.run_polling(drop_pending_updates=True,
                            allowed_updates=Update.ALL_TYPES)
     return 0
@@ -1939,6 +2263,3 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
-
-

@@ -8,17 +8,25 @@ el push cuando el *arr no sabe leer el nombre del fichero.
 import asyncio
 import os
 import sys
+import tempfile
 import types
 
 # la raiz del proyecto es la carpeta de arriba: asi el script vale desde
 # cualquier directorio y en cualquier maquina
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# una base de usar y tirar: estas pruebas no deben tocar la del bot
+RUTA_BD = os.path.join(tempfile.gettempdir(), "hispabot_prueba_entregas.db")
+os.environ["BASE_DATOS"] = RUTA_BD
+
+import almacen                                                          # noqa: E402
 import bot
 import arr
 import formato
 import hispashare
 import novedades
+
+almacen.iniciar()
 
 fallos = []
 
@@ -552,6 +560,8 @@ def septima_prueba():
 asyncio.run(quinta_prueba())
 asyncio.run(sexta_prueba())
 septima_prueba()
+if os.path.exists(RUTA_BD):
+    os.remove(RUTA_BD)
 print()
 if fallos:
     print(f"FALLOS ({len(fallos)}):")

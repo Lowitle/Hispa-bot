@@ -3,15 +3,23 @@
 import asyncio
 import os
 import sys
+import tempfile
 import types
 
 # la raiz del proyecto es la carpeta de arriba: asi el script vale desde
 # cualquier directorio y en cualquier maquina
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# una base de usar y tirar: estas pruebas no deben tocar la del bot
+RUTA_BD = os.path.join(tempfile.gettempdir(), "hispabot_prueba_callbacks.db")
+os.environ["BASE_DATOS"] = RUTA_BD
+
+import almacen                                                          # noqa: E402
 import bot
 import hispashare
 import novedades
+
+almacen.iniciar()
 
 fallos = []
 
@@ -85,7 +93,11 @@ async def probar():
     revisar(len(texto) <= 1024, f"pie de {len(texto)} <= 1024")
     revisar("Cincuenta años" in texto or "Sinopsis" not in texto,
             "la pagina 1 lleva la sinopsis")
-    revisar("\nAudios: " in texto and "\nSubtítulos: " in texto,
+    # que cada idioma vaya en su linea depende de la ficha del dia: la de en
+    # medio puede no traer subtitulos, asi que se mira lo que traen sus releases
+    idiomas = [bot.formato._idiomas(release.idiomas) for release in paginas[0][1]]
+    revisar(("\nAudios: " in texto) == any(a for a, _ in idiomas)
+            and ("\nSubtítulos: " in texto) == any(s for _, s in idiomas),
             "audios y subtitulos van en su propia linea")
     revisar("Última actualización: " in texto,
             "la fecha va etiquetada y en su linea")
@@ -187,7 +199,7 @@ async def probar():
                  if (b.callback_data or "").startswith(("r", "s"))]
     revisar(sum(1 for t in etiquetas if t.startswith("🔥")) == 1,
             f"un solo boton de pedir: {etiquetas}")
-    revisar(len(etiquetas) == 4, f"cuatro botones en total: {etiquetas}")
+    revisar(len(etiquetas) == 5, f"cinco botones en total: {etiquetas}")
     revisar(any("release" in t for t in etiquetas),
             f"el contador habla de releases: {etiquetas}")
     revisar(all(d.startswith("rg:") for d in callbacks),
@@ -231,6 +243,8 @@ async def probar():
 
 
 asyncio.run(probar())
+if os.path.exists(RUTA_BD):
+    os.remove(RUTA_BD)
 print()
 if fallos:
     print(f"FALLOS ({len(fallos)})")

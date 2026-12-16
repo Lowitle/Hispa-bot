@@ -23,6 +23,13 @@ conocer. Tres detalles que conviene tener presentes:
   con la coma de las listas puesta a mano y con cada palabra clave antes de
   darse por vencida.
 
+Y un aviso sobre `imdb_score`, que costo un buen rato: la API lo manda en
+decimas (78 -> 7.8), pero en algunas fichas ese campo trae un numero que **no**
+es una nota (236585, 22042, 1676784...: votos, a juzgar por la web, que en esa
+misma ficha enseña 7.4). `_nota()` descarta cualquier valor fuera de 1.0-10.0
+-- antes se pintaba "Serie (2204.2)" -- y, si el bot ha puesto el gancho
+`NOTA_WEB` (`comentarios.nota`), la nota buena se le pide a la ficha de la web.
+
 Y ojo con las dos palabras, que la web usa con sentido propio:
 
 * `Fichero` es **un fichero** (un elink eD2K: un episodio, o la pelicula);
@@ -56,6 +63,11 @@ CACHE_MIN = float(os.getenv("HISPASHARE_CACHE_MIN") or 10)
 
 #: Ultima cuota vista en las cabeceras de la API (para /estado).
 CUOTA: dict[str, int] = {"limite": 0, "restante": -1}
+
+#: Gancho para la nota que la API no sabe dar: `id -> nota` o None. Lo pone
+#: `bot.py` con `comentarios.nota`, que es quien tiene abierta la sesion de la
+#: web. Sin gancho (comprobar.py, consola) esa ficha se queda sin nota.
+NOTA_WEB = None
 
 TIPOS = ("movie", "series", "documentary", "music")
 
@@ -625,6 +637,34 @@ def _tipo(valor) -> str:
     return texto if texto in TIPOS else "otro"
 
 
+#: La nota de IMDb va en decimas (78 = 7.8): fuera de esta horquilla el campo
+#: no trae una nota, trae otra cosa (236585, 22042...).
+NOTA_MINIMA, NOTA_MAXIMA = 10, 100
+
+
+def _nota(valor) -> tuple[float | None, bool]:
+    """`imdb_score` de la API -> (nota de 0 a 10, si el dato venia roto).
+
+    Un 0 o un vacio es "esta ficha no tiene nota" (la web tampoco la enseña),
+    pero un numero fuera de 1.0-10.0 es un dato roto -- la API manda ahi los
+    votos de algunas fichas -- y se devuelve como nota None **marcado**, para
+    que `_titulo()` le pida la buena a la web por el gancho `NOTA_WEB`. Antes
+    de esto, "La jaula" salia como "Serie (2204.2)" y "Mono malo" como
+    "Serie (23658.5)".
+    """
+    if valor in (None, ""):
+        return None, False
+    try:
+        crudo = float(valor)
+    except (TypeError, ValueError):
+        return None, True
+    if crudo <= 0:
+        return None, False
+    if not NOTA_MINIMA <= crudo <= NOTA_MAXIMA:
+        return None, True
+    return round(crudo / 10, 1), False
+
+
 def _titulo(bruto: dict) -> Titulo:
     """Convierte un objeto de /titles en un Titulo."""
     nombre = str(bruto.get("title") or "").strip()
@@ -644,11 +684,10 @@ def _titulo(bruto: dict) -> Titulo:
     generos = [g.get("name") if isinstance(g, dict) else g
                for g in (bruto.get("genres") or [])]
 
-    nota = bruto.get("imdb_score")
-    try:
-        nota = round(float(nota) / 10, 1) if nota not in (None, "") else None
-    except (TypeError, ValueError):
-        nota = None
+    nota, rota = _nota(bruto.get("imdb_score"))
+    ident = int(bruto.get("id") or 0)
+    if rota and ident and NOTA_WEB is not None:
+        nota = NOTA_WEB(ident)          # la API la trae rota: manda la web
 
     try:
         anyo = int(bruto["production_year"]) if bruto.get("production_year") else None

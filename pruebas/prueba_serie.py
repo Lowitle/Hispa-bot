@@ -4,14 +4,22 @@ import asyncio
 import dataclasses
 import os
 import sys
+import tempfile
 import types
 
 # la raiz del proyecto es la carpeta de arriba: asi el script vale desde
 # cualquier directorio y en cualquier maquina
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# una base de usar y tirar: estas pruebas no deben tocar la del bot
+RUTA_BD = os.path.join(tempfile.gettempdir(), "hispabot_prueba_serie.db")
+os.environ["BASE_DATOS"] = RUTA_BD
+
+import almacen                                                          # noqa: E402
 import bot
 import hispashare as h
+
+almacen.iniciar()
 
 fallos = []
 
@@ -164,6 +172,8 @@ async def probar():
 
 
 asyncio.run(probar())
+if os.path.exists(RUTA_BD):
+    os.remove(RUTA_BD)
 print()
 if fallos:
     print(f"FALLOS ({len(fallos)})")

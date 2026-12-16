@@ -36,6 +36,10 @@ pasada normal cuesta **una sola petición**.
    ficha completa**, que reescribe el mismo mensaje: Telegram no sabe saltar a un
    mensaje, pero así tampoco hace falta (ver *Navegar por las fichas*). **↩️
    Volver** devuelve el aviso tal y como llegó.
+6. **Los comentarios no se buscan solos**: se sigue una ficha a mano (botón
+   **👀 Seguir comentarios**) y cada `COMENTARIOS_MINUTOS` se mira una tanda de
+   las seguidas, avisando solo de lo que llega desde entonces (ver *Los
+   comentarios de la web*).
 
 **Primera vez.** Con la base vacía no tiene sentido escupir medio catálogo: se
 siembra en silencio y solo se avisan los `SEMILLA_NOTIFICAR` títulos más nuevos
@@ -98,9 +102,14 @@ diagnóstico y arranca el bot.
 | `SONARR_PERFIL` / `SONARR_ROOT` | Perfil y carpeta raíz de Sonarr. |
 | `CAZAR_RELEASE` | `1` = intentar bajar la release avisada; `0` = búsqueda normal. |
 | `ULTIMOS_CAPITULOS` | Cuántos capítulos encarga el botón «los últimos N» (3 por defecto). |
+| `COMENTARIOS_MINUTOS` | Cada cuánto se miran los comentarios de las fichas seguidas (10; `0` = apagado). |
+| `COMENTARIOS_POR_TANDA` | Fichas seguidas por tanda (4): la rotación va pasando por todas. |
+| `COMENTARIOS_MAX` | Tope de fichas seguidas (40). |
+| `COMENTARIOS_POR_AVISO` | Comentarios que enseña el aviso (3); el resto, en la ficha. |
 | `ZONA_HORARIA` | Fechas del mensaje y del log (`Europe/Madrid`). |
 | `LOG_NIVEL` | `INFO` o `DEBUG`. |
 | `ESPERA_ENVIO` | Pausa entre avisos seguidos (1,2 s por defecto). |
+| `TELEGRAM_TIMEOUT` | Segundos que se espera a Telegram por petición (30; la librería trae 5 y se queda corto con las portadas por URL). |
 
 La API corta con **403** a cualquier cliente que no parezca un navegador: por eso
 todo pasa por `curl_cffi` con huella de Chrome. `urllib` y `requests` no valen.
@@ -122,6 +131,9 @@ todo pasa por `curl_cffi` con huella de Chrome. `urllib` y `requests` no valen.
 | `/filtrar audio es` | Solo ficheros con castellano o latino. |
 | `/filtrar off` | Quitar todos los filtros. |
 | `/suscribir` / `/baja` | Activar o desactivar los avisos en el chat. |
+| `/comentarios` | Las fichas cuyos comentarios se siguen (año, guardados y fecha del último). |
+| `/comentarios off 483` | Dejar de seguir los comentarios de esa ficha. |
+| `/comentarios mirar` | Mirar ahora mismo las fichas seguidas y mandar lo nuevo. |
 | `/estado` | Cupo de la API, marcador, base de datos y estado de los *arr. |
 | `/sondear` | Pasar ahora mismo y mandar lo que haya. |
 
@@ -310,7 +322,7 @@ igual.
 
 ---
 
-## Los comentarios de la web (no se leen)
+## Los comentarios de la web
 
 La API del token **no expone los comentarios**. Su `/openapi.json` —público,
 200 sin credenciales— declara solo tres rutas: `/health`, `/titles` y
@@ -320,42 +332,122 @@ La API del token **no expone los comentarios**. Su `/openapi.json` —público,
 `include=comments`: `/titles` solo acepta `q`, `sort_by`, `sort_order` y
 `cursor`.
 
-La web sí los tiene, pero por un AJAX suyo, encontrado en `inc/hs.js`
-(`CommentsShow`):
+La web sí los tiene, y tampoco da un feed global: ni `/ajax/comments_last.php`,
+ni `/rss.php`, ni `comments_show.php` sin `title_id` devuelven una lista. El
+único camino es **ficha a ficha**, con el AJAX que usa la web al abrir una ficha
+(`CommentsShow`, en `inc/hs.js`):
 
 ```text
 GET https://www.hispashare.org/ajax/comments_show.php?title_id=483&all=1
 ```
 
-- **Sin sesión.** Responde 200 con la misma sesión `curl_cffi` del bot, sin
-  cookies ni credenciales.
 - **Sin cupo.** No lleva `Authorization` ni devuelve `ratelimit-*`, así que no
   gasta las 250 peticiones/hora del token: es tráfico a la web.
+- **Funciona sin credenciales** (modo invitado), con la misma sesión `curl_cffi`
+  del bot. Con cuenta en el `.env` se pide además con sesión iniciada, y solo
+  entonces llegan las respuestas de los comentarios (ver abajo).
 - **Todo de golpe.** `all=1` devuelve todos los comentarios en un HTML (Pulp
-  Fiction: 14 en 22 KB); `all=0`, solo el primero y el botón «Mostrar todos».
-  No pagina.
-- `title_id` es el `id` de `/titles`. Vienen por fecha descendente, con autor
-  (y su gravatar), fecha `(dd/mm/aaaa)`, votos `+N` y el texto con `<br />`,
-  `<b>` y `<a>`. Son planos: no hay respuestas anidadas.
-- Una ficha sin comentarios dice «No hay comentarios» y trae un comentario
-  plantilla del *Administrador* con `COMMENT_-1`, que no es de nadie.
+  Fiction: 14 en 22 KB), del más nuevo al más viejo; `all=0`, solo el mejor
+  valorado —no el último— y el botón «Mostrar todos». No pagina.
+- `title_id` es el `id` de `/titles`. Cada comentario trae autor (y su
+  gravatar), fecha `(dd/mm/aaaa)` —sin hora—, votos `+N` y el texto con
+  `<br />`, `<b>` y `<a>`.
+- Las **respuestas** a un comentario viven en un hueco aparte (`CCLIST<id>`) y
+  **no llegan sin sesión**: la web entera está detrás de un login (una ficha sin
+  sesión es solo el formulario) y `ajax/comment_comment.php`, que es quien las
+  sirve, responde *«ERROR: no has iniciado sesión»*. El contador de la web
+  también cuenta solo las cabeceras: Black Clover pone «Comentarios (3)» con
+  Falkenberg y dos más, aunque debajo de Falkenberg haya catorce respuestas. Con
+  cuenta (ver abajo) el bot entra y las recibe; sin cuenta cuadra con el
+  contador y se pierde las respuestas.
+- Los **ids son globales y crecientes** (5492, 12195, 149502…), así que
+  ordenan y deduplican sin ambigüedad: un comentario editado conserva su id.
+- Una ficha sin comentarios no trae ni un `COMMENT_<id>`: devuelve una tabla de
+  una línea que dice literalmente «No hay comentarios», y es lo único que
+  `pedir()` traduce a lista vacía. Cualquier otra cosa que no traiga las marcas
+  esperadas es un fallo, no una ficha vacía.
 
-**El bot no los lee, y no es un olvido:** es HTML de una maquetación que no
-está documentada ni prometida —si cambia, deja de funcionar sin avisar—; y el
-texto es de usuarios, así que habría que limpiarlo y escaparlo antes de
-mandarlo a Telegram. Si algún día se integra, el sitio natural es un botón de
-la ficha; y como en el pie de una foto solo caben 1024 caracteres, iría en un
-mensaje aparte, paginado y con los comentarios recortados.
+### La cuenta de la web (opcional)
+
+Las **respuestas** solo se ven con sesión iniciada. Si en el `.env` hay
+`HISPASHARE_WEB_USUARIO` y `HISPASHARE_WEB_CLAVE`, el bot rellena el formulario
+de la portada (`POST /` con `username`, `password` y `login`) **una vez por
+proceso**, al leer los primeros comentarios, y desde ahí pide
+`comments_show.php` con esa sesión: la web manda entonces las respuestas dentro
+del hueco `CCLIST<id>` de su comentario y `comentarios._respuestas()` las saca
+como un comentario más. **Las respuestas no traen id propio** (solo un
+`CCDEL<id>` en las que uno mismo puede borrar), así que el bot les fabrica uno
+estable a partir del padre (`padre * 1000 + n`) para no repetir avisos y guarda
+a quién contestan: el aviso las enseña como `kahuna0k ↳ respuesta a
+Falkenberg`. Si la web borra una respuesta, las de detrás cambian de número y
+pueden repetirse una vez.
+
+Con la misma sesión se lee también la **nota de IMDb** cuando la API la manda
+rota: en algunas fichas `imdb_score` no es una nota sino otra cosa (236585,
+22042...: votos, a juzgar por la web, que en esa misma ficha enseña 7.4) y el
+aviso salía como «Serie (2204.2)». `hispashare._nota()` descarta cualquier
+valor fuera de 1.0-10.0 y `comentarios.nota()` pide la buena a la ficha de la
+web (una página de ~100 KB por ficha, recordada por id; si la web falla, esa
+ficha sale sin nota y se reintenta en la próxima pasada). Sin los dos campos del
+`.env` esa ficha se queda sin nota, que es mejor que una inventada.
+
+- **La web no usa códigos de estado.** Si el usuario o la clave fallan, contesta
+  200 con el mismo formulario y su aviso, así que el bot mira el botón y no el
+  código: la página con sesión trae `close_session` («Cerrar sesión») y la de
+  fuera trae `login` («Iniciar»). Ojo con `name="form_login"`, que sale **en
+  las dos**. Con la clave mal, `pedir()` lanza error: la línea base de la ficha
+  no se toca, el log lo dice y se arregla en el `.env`.
+- **La sesión caduca.** Si el AJAX devuelve el formulario en vez de la lista, se
+  olvida la sesión, se vuelve a entrar y se repite la petición una vez; si aun
+  así no hay sesión, la ficha cuenta como fallo, nunca como «sin comentarios».
+- **Dejar los dos campos vacíos** vuelve al modo invitado sin tocar nada más: se
+  leen las cabeceras y punto. `/comentarios` y `/estado` enseñan en qué modo
+  está («Web: invitado (solo cabeceras, sin respuestas)» o
+  «Web: sesion de <usuario>»).
+
+### Seguir una ficha
+
+Como el endpoint es ficha a ficha, el bot no adivina: se sigue a mano.
+**👀 Seguir comentarios** está en la notificación, en la ficha y en el aviso de
+comentarios, donde pasa a ser **🔕 Dejar de seguir los comentarios**. Se sigue
+la ficha, no el chat: los avisos van a los chats con avisos (`/baja` los apaga)
+y el tope es `COMENTARIOS_MAX` fichas.
+
+- **La primera vuelta es silenciosa.** Al seguir una película de 1994, sus
+  catorce comentarios se guardan como histórico y no se manda nada: avisar de lo
+  viejo al pulsar el botón no es un aviso, es una inundación.
+- **Cada `COMENTARIOS_MINUTOS`** (10 por defecto, `0` = apagado) se miran
+  `COMENTARIOS_POR_TANDA` fichas (4), empezando por las que hace más tiempo que
+  no se miran: con más fichas que hueco, la rotación acaba pasando por todas.
+- **Un aviso por ficha y tanda**, con hasta `COMENTARIOS_POR_AVISO` comentarios
+  (3; el resto, en la ficha) y el recuento completo en el titular: cinco
+  comentarios entre dos tandas son un mensaje, no cinco.
+- **Nada suena dos veces.** El aviso se apunta por `comment_id`, que es global.
+  Los que no llegan a ningún chat se quedan pendientes y se reintentan.
+- **Un fallo no rompe la tanda.** Si la web no contesta (mantenimiento, login,
+  HTML nuevo) la ficha cuenta como error, su línea base no se toca y pasa al
+  final de la rotación: no se pierde lo pendiente ni se re-avisa lo leído.
+- **`/comentarios`** enseña las fichas seguidas (año, comentarios guardados y la
+  fecha del último), **`/comentarios off 483`** deja de seguir —y tira lo que
+  aún no se había avisado— y **`/comentarios mirar`** hace una tanda ahora.
+
+El texto es de usuarios: `comentarios._texto()` le quita el HTML, deshace las
+entidades y lo deja en líneas, y `formato.comentarios_nuevos()` lo **escapa**
+antes de mandarlo. El HTML de la web no está documentado ni prometido —si
+cambia, deja de funcionar sin avisar—, así que si la página no trae las marcas
+esperadas `pedir()` lanza error en vez de dar la ficha por vacía: devolver `[]`
+a ciegas borraría la línea base y repetiría avisos viejos.
 
 ---
 
 ## Pruebas
 
-Los scripts de `pruebas\` comprueban los callbacks, los teclados y el modelo de
-releases **sin hablar con Telegram, con la API ni con el \*arr**: las fichas se
-construyen a mano y `anadir_serie`, `anadir_pelicula`, `_en_cola` y `ya_tengo`
-se sustituyen por dobles que apuntan lo que reciben. No hacen falta tokens ni
-conexión.
+Los scripts de `pruebas\` comprueban los callbacks, los teclados, el modelo de
+releases y los comentarios **sin hablar con Telegram, con la API ni con el
+\*arr**: las fichas se construyen a mano, el HTML de los comentarios va guardado
+en el propio script y `anadir_serie`, `anadir_pelicula`, `_en_cola`, `ya_tengo`
+y la sesión de la web se sustituyen por dobles que apuntan lo que reciben. No
+hacen falta tokens ni conexión.
 
 ```bat
 python pruebas\prueba_callbacks.py
@@ -363,6 +455,7 @@ python pruebas\prueba_entregas.py
 python pruebas\prueba_serie.py
 python pruebas\prueba_capturar.py
 python pruebas\prueba_busqueda.py
+python pruebas\prueba_comentarios.py
 ```
 
 Cada comprobación imprime una línea (`OK` / `FALLO`) y el script termina con
@@ -372,11 +465,12 @@ directorio: cada uno calcula la raíz del proyecto desde su propia ruta.
 
 | Script | Qué cubre |
 | --- | --- |
-| `prueba_callbacks.py` | `cb_ficha` y `cb_anadir`, paginación de la ficha y que todo `callback_data` cabe en 64 bytes. |
+| `prueba_callbacks.py` | `cb_ficha` y `cb_anadir`, paginación de la ficha, el botón de seguir comentarios en su sitio y que todo `callback_data` cabe en 64 bytes. |
 | `prueba_entregas.py` | Agrupación de ficheros en releases, el texto de la ficha, el reenvío del último aviso al arrancar y los rechazos del \*arr (motivo traducido y ordenado por importancia —idioma y formatos incluidos— y títulos de rescate que conservan la cola del nombre, con los nombres de la ficha y sin que un `400` corte la cascada). |
 | `prueba_serie.py` | `Titulo.es_serie`: Radarr o Sonarr, temporada del alta y anotación del añadido. |
 | `prueba_capturar.py` | El menú de descargas: release entera, últimos N, elegir capítulo, solo alta, el `🔥` del aviso y la ayuda. |
 | `prueba_busqueda.py` | La búsqueda sin comando: `/buscar` a secas abre la ventanita (`ForceReply`), el texto suelto busca (y en un grupo solo si responde al bot), los resultados llevan «Buscar otra» y la ayuda lo cuenta. Además, la búsqueda tolerante con una API de mentira: sin comas, con la coma pegada, con la coma de la lista puesta a mano, sin tildes y con el orden cambiado; que no devuelva fichas que no encajan y que no gaste más de cuatro peticiones. Sin red: `hispashare.buscar` y `hispashare._peticion` se sustituyen por dobles. |
+| `prueba_comentarios.py` | Los comentarios: el parser del HTML de la web (autores, votos —también `+N` pegados—, fecha y texto llano, con la plantilla fuera), `pedir()` distinguiendo «sin comentarios» de «la web no contesta», el aviso de formato con los comentarios recortados y escapados, la primera vuelta silenciosa al seguir una ficha, el aviso único por `comment_id`, que un fallo no toque la línea base, que la rotación pase por todas las fichas (también las vacías), que dejar de seguir tire lo pendiente, y el botón de seguir: la etiqueta, el callback y el tope de `COMENTARIOS_MAX`; y la cuenta de la web: que se entre una sola vez con los campos del formulario, que una clave mala dé error sin llegar a pedir la ficha y que una sesión caducada se reintente; y las respuestas de la web: que salgan del hueco `CCLIST` con un id sacado del padre, su autor y a quién contestan (sin colarse el editor de respuestas), que de invitado no aparezca ninguna, y que el aviso las enseñe con `↳ respuesta a`; y la nota de IMDb: que el `imdb_score` roto de la API (236585, 22042...) se descarte en vez de pintar «Serie (2204.2)», que se le pregunte a la web por el id, que `comentarios.nota()` la lea del bloque «Puntuación IMDB» (y no del de «Puntuación usuarios»), que se recuerde por id, que de invitado ni se intente, que una sesión caducada se reintente y que un fallo de la web deje la ficha sin nota sin recordar el fallo. Sin red: la sesión de `pedir()` se sustituye por una falsa, el login también, y la base es un fichero temporal. |
 
 ---
 
@@ -385,14 +479,15 @@ directorio: cada uno calcula la raíz del proyecto desde su propia ruta.
 | Fichero | Contenido |
 | --- | --- |
 | `hispashare.py` | Cliente de la API: sesión Chrome, cupo, dataclasses y normalización de fichas. |
-| `almacen.py` | SQLite: chats, fichas y ficheros vistos, marcador, añadidos. |
+| `almacen.py` | SQLite: chats, fichas y ficheros vistos, marcador, añadidos, fichas seguidas y comentarios. |
 | `novedades.py` | Qué es nuevo y a qué chat le interesa. |
 | `formato.py` | HTML de los avisos y de la ficha paginada, con los límites de Telegram. |
 | `arr.py` | Radarr y Sonarr: alta, perfiles, biblioteca y la caza por hash. |
 | `bot.py` | Handlers, teclados, sondeo y `--preview` / `--ficha` / `--sembrar`. |
+| `comentarios.py` | Los comentarios de una ficha, leídos del AJAX de la web (sin cupo de la API). |
 | `comprobar.py` | Diagnóstico de tokens, API, base y *arr. |
 | `arrancar.bat` | Diagnóstico + arranque en Windows. |
-| `pruebas/` | Los cinco scripts de prueba (ver *Pruebas*). |
+| `pruebas/` | Los seis scripts de prueba (ver *Pruebas*). |
 | `datos/hispabot.db` | La base (se crea sola; no se sube al repositorio). |
 
 ---
