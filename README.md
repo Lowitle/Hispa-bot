@@ -48,3 +48,7 @@ levanta solo cuando arranca Docker o si se cae. No abre ningún puerto.
 Todo lo demás —cada variable del `.env`, los comandos del bot, cómo se navega
 por la ficha, los botones y la «caza» de la release exacta, los comentarios, las
 pruebas y los problemas típicos— está en **[LEEME.md](LEEME.md)**.
+
+## Licencia
+
+GNU General Public License v3.0 — ver **[LICENSE](LICENSE)**.
