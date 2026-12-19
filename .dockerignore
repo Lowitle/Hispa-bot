@@ -1,0 +1,21 @@
+# Lo que NO entra en la imagen: secretos, estado, pruebas y trastos de desarrollo
+.git
+.gitignore
+.env
+.env.example
+datos/
+pruebas/
+__pycache__/
+*.py[cod]
+*.log
+*.db
+*.bat
+*.md
+.venv/
+venv/
+.vscode/
+.idea/
+_arr.py
+_caza.py
+_magnet.py
+_push.py

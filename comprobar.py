@@ -70,10 +70,13 @@ def _variable(nombre: str) -> str:
 def entorno() -> None:
     _titulo("1. Entorno")
     bien(f"Python {sys.version.split()[0]} en {sys.executable}")
-    if not os.path.exists(os.path.join(RAIZ, ".env")):
-        aviso("no hay .env junto a los .py: copia .env.example y rellénalo")
-    else:
+    if os.path.exists(os.path.join(RAIZ, ".env")):
         bien(".env encontrado")
+    elif _variable("TELEGRAM_BOT_TOKEN") or _variable("HISPASHARE_API_TOKEN"):
+        # en Docker no hay .env dentro de la imagen: lo pasa compose (env_file)
+        bien("sin .env: las variables llegan del entorno (Docker)")
+    else:
+        aviso("no hay .env junto a los .py: copia .env.example y rellénalo")
     if not _variable("TELEGRAM_BOT_TOKEN"):
         mal("falta TELEGRAM_BOT_TOKEN")
     if not _variable("HISPASHARE_API_TOKEN"):

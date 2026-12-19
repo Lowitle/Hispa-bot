@@ -81,6 +81,47 @@ diagnóstico y arranca el bot.
 
 ---
 
+## En Docker
+
+Es un proceso suelto que no abre ningún puerto (Telegram va por salida): la
+imagen lleva el código y las dependencias, los tokens entran por `.env`
+(`env_file`) y la base se queda fuera del contenedor, en `./datos`.
+`restart: unless-stopped` hace el resto: lo levanta cuando arranca Docker y lo
+vuelve a levantar si se cae o si se reinicia la máquina, así que deja de haber
+que mirar si está en marcha.
+
+```bash
+docker compose build              # la primera vez (y si cambia requirements.txt)
+docker compose up -d              # arrancarlo como servicio
+docker compose logs -f --tail 50  # el log, igual que en la ventana
+docker compose restart            # reiniciar (recoloca el reenvío de arranque)
+docker compose down               # pararlo (la base se queda en ./datos)
+```
+
+Para llevar el catálogo ya visto de un equipo a otro basta con copiar
+`datos/hispabot.db` junto al `docker-compose.yml`. Con la carpeta `datos`
+vacía se siembra en silencio, como la primera vez.
+
+`docker compose run --rm hispabot python comprobar.py` hace el mismo
+diagnóstico que en local, pero dentro del contenedor (para probar tokens y
+rutas antes de arrancarlo de verdad).
+
+Tres cosas que conviene saber:
+
+- **No lo tengas a la vez en dos sitios con el mismo token.** Telegram solo
+  deja que un proceso haga `getUpdates`: si el de Windows y el contenedor
+  corren a la vez se pisan (`Conflict: terminated by other getUpdates
+  request`) y los avisos pueden salir por cualquiera de los dos. Para pasar de
+  uno a otro: para el de Windows y luego `docker compose up -d`.
+- **`./datos` tiene que ser del usuario del contenedor** (`uid 1000`). En
+  Docker Desktop da igual; en un NAS que guarde la carpeta con otro usuario,
+  descomenta `user: "1026:100"` en el compose (los ids salen con `id` o
+  `ls -n`) o haz `chown -R 1000:1000 datos`.
+- **El log ya no es un fichero**: va por stdout y lo ve `docker compose logs`;
+  lo rota la propia configuración de Docker (`10m`, 3 ficheros).
+
+---
+
 ## Configuración (`.env`)
 
 | Variable | Para qué |
@@ -487,6 +528,9 @@ directorio: cada uno calcula la raíz del proyecto desde su propia ruta.
 | `comentarios.py` | Los comentarios de una ficha, leídos del AJAX de la web (sin cupo de la API). |
 | `comprobar.py` | Diagnóstico de tokens, API, base y *arr. |
 | `arrancar.bat` | Diagnóstico + arranque en Windows. |
+| `Dockerfile` | Imagen (`python:3.12-slim`, usuario `bot` sin privilegios, estado en `/app/datos`). |
+| `docker-compose.yml` | El servicio: `restart: unless-stopped`, `.env` por `env_file` y `./datos` como volumen. |
+| `.dockerignore` | Lo que no entra en la imagen: `.env`, `datos/`, `pruebas/`, `*.log`, los scripts `_*`. |
 | `pruebas/` | Los seis scripts de prueba (ver *Pruebas*). |
 | `datos/hispabot.db` | La base (se crea sola; no se sube al repositorio). |
 
@@ -508,6 +552,12 @@ directorio: cada uno calcula la raíz del proyecto desde su propia ruta.
   devolviendo fichas nuevas; si el chat no está activo, `/suscribir`.
 - **Se ha perdido un aviso** → este bot no guarda catálogo: lo que no se vio en
   una pasada no se recupera. `/novedades` sirve de red de seguridad.
+- **`Conflict: terminated by other getUpdates request`** (o avisos que salen
+  por donde no toca) → hay dos copias del bot con el mismo token a la vez, la
+  de Windows y el contenedor: deja una sola (ver *En Docker*).
+- **`unable to open database file` / `database is locked` en Docker** → la
+  carpeta `./datos` no es del usuario del contenedor: `chown -R 1000:1000
+  datos` o pon `user: "uid:gid"` en el `docker-compose.yml`.
 - **El indexer `hispa-indexer` de Sonarr está roto** → es ajeno al bot, pero
   mientras devuelva error la caza por hash fallará y se caerá a la búsqueda
   normal. Revísalo en Sonarr → Settings → Indexers.

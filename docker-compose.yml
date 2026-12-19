@@ -1,0 +1,22 @@
+# Hispa-bot como servicio: lo levanta Docker al arrancar y lo vuelve a levantar
+# si se cae (restart: unless-stopped). No abre puertos: Telegram va por salida.
+# El estado (la base) vive en ./datos, fuera del contenedor; los tokens, en .env.
+services:
+  hispabot:
+    build: .
+    image: hispabot:latest
+    container_name: hispabot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # hora del log (las fechas de las fichas ya usan ZONA_HORARIA del .env)
+      TZ: Europe/Madrid
+    volumes:
+      - ./datos:/app/datos
+    # si la carpeta ./datos es de otro usuario (NAS), descomenta y pon sus ids:
+    # user: "1026:100"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
