@@ -1,10 +1,13 @@
 # Hispa-bot como servicio: lo levanta Docker al arrancar y lo vuelve a levantar
 # si se cae (restart: unless-stopped). No abre puertos: Telegram va por salida.
 # El estado (la base) vive en ./datos, fuera del contenedor; los tokens, en .env.
+# Este es el del repo: `docker compose build` lo construye en local y
+# `docker compose pull` baja la imagen publicada (ghcr.io/lowitle/hispa-bot).
+# Para la UI (Portainer / Container Manager) esta docker-compose.stack.yml.
 services:
   hispabot:
     build: .
-    image: hispabot:latest
+    image: ghcr.io/lowitle/hispa-bot:latest
     container_name: hispabot
     restart: unless-stopped
     env_file: .env

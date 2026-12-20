@@ -84,14 +84,28 @@ diagnóstico y arranca el bot.
 ## En Docker
 
 Es un proceso suelto que no abre ningún puerto (Telegram va por salida): la
-imagen lleva el código y las dependencias, los tokens entran por `.env`
-(`env_file`) y la base se queda fuera del contenedor, en `./datos`.
-`restart: unless-stopped` hace el resto: lo levanta cuando arranca Docker y lo
-vuelve a levantar si se cae o si se reinicia la máquina, así que deja de haber
-que mirar si está en marcha.
+imagen lleva el código y las dependencias, los tokens entran por entorno
+(`env_file` o `environment`) y la base se queda fuera del contenedor, en
+`/app/datos`. `restart: unless-stopped` hace el resto: lo levanta cuando
+arranca Docker y lo vuelve a levantar si se cae o si se reinicia la máquina,
+así que deja de haber que mirar si está en marcha.
+
+### Sin clonar nada (la imagen de GHCR)
+
+Cada push a `master` construye la imagen y la publica en GHCR
+(`ghcr.io/lowitle/hispa-bot:latest`, amd64 y arm64) con el workflow de
+`.github/workflows/docker.yml`. Con eso, desplegar es pegar
+`docker-compose.stack.yml` en la UI de Docker (Portainer: *Stacks → Add stack →
+Web editor*; Synology Container Manager: *Proyecto → Crear*; Dockge: *+ →
+Compose*) y rellenar los dos tokens en el propio texto. Ese compose no lleva
+`build`: tira de la imagen ya hecha, guarda la base en un volumen con nombre
+(`hispabot_datos`, sin problemas de permisos en un NAS) y deja las demás
+opciones como líneas `environment:` con los mismos nombres que el `.env`.
+
+### Desde el repo
 
 ```bash
-docker compose build              # la primera vez (y si cambia requirements.txt)
+docker compose build              # construye en local (o `docker compose pull` para la de GHCR)
 docker compose up -d              # arrancarlo como servicio
 docker compose logs -f --tail 50  # el log, igual que en la ventana
 docker compose restart            # reiniciar (recoloca el reenvío de arranque)
@@ -529,7 +543,9 @@ directorio: cada uno calcula la raíz del proyecto desde su propia ruta.
 | `comprobar.py` | Diagnóstico de tokens, API, base y *arr. |
 | `arrancar.bat` | Diagnóstico + arranque en Windows. |
 | `Dockerfile` | Imagen (`python:3.12-slim`, usuario `bot` sin privilegios, estado en `/app/datos`). |
-| `docker-compose.yml` | El servicio: `restart: unless-stopped`, `.env` por `env_file` y `./datos` como volumen. |
+| `docker-compose.yml` | El servicio desde el repo: `restart: unless-stopped`, `.env` por `env_file` y `./datos` como volumen (imagen `ghcr.io/lowitle/hispa-bot`). |
+| `docker-compose.stack.yml` | El stack para pegar en la UI (Portainer / Container Manager): `image:` de GHCR, tokens en `environment:` y volumen con nombre `hispabot_datos`. |
+| `.github/workflows/docker.yml` | Actions: construye la imagen (amd64 + arm64) y la sube a GHCR en cada push a `master` o etiqueta `v*`. |
 | `.dockerignore` | Lo que no entra en la imagen: `.env`, `datos/`, `pruebas/`, `*.log`, los scripts `_*`. |
 | `pruebas/` | Los seis scripts de prueba (ver *Pruebas*). |
 | `datos/hispabot.db` | La base (se crea sola; no se sube al repositorio). |

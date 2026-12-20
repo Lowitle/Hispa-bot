@@ -1,0 +1,38 @@
+# Hispa-bot para pegar en la UI de Docker, sin clonar ni construir nada:
+#   Portainer  -> Stacks > Add stack > Web editor
+#   Synology Container Manager -> Proyecto > Crear
+#   Dockge     -> + > Compose
+# La imagen ya viene hecha de GHCR (amd64 y arm64). Rellena los dos tokens y
+# despliega. No abre puertos: Telegram va por salida.
+# El resto de opciones (cada cuanto mira, Radarr/Sonarr, cuenta de la web...)
+# se anaden como lineas `environment:` con el mismo nombre que en .env.example.
+services:
+  hispabot:
+    image: ghcr.io/lowitle/hispa-bot:latest
+    container_name: hispabot
+    restart: unless-stopped
+    environment:
+      TZ: Europe/Madrid
+      TELEGRAM_BOT_TOKEN: ""     # @BotFather (obligatorio)
+      TELEGRAM_CHAT_ID: ""       # opcional: chat del aviso "bot conectado"
+      HISPASHARE_API_TOKEN: ""   # https://www.hispashare.org/token/ (obligatorio)
+      # Radarr / Sonarr (opcional: sin clave, los botones no salen)
+      # RADARR_URL: http://192.168.1.10:7878
+      # RADARR_API_KEY: ""
+      # SONARR_URL: http://192.168.1.10:8989
+      # SONARR_API_KEY: ""
+      # Ejemplos de otras: POLL_MINUTOS: "15", SEMILLA_NOTIFICAR: "3",
+      # HISPASHARE_WEB_USUARIO / HISPASHARE_WEB_CLAVE (respuestas de comentarios)
+    volumes:
+      # volumen con nombre: Docker pone los permisos bien en cualquier NAS
+      # (el bot corre con uid 1000). Para usar una carpeta tuya, cambia a
+      # "./datos:/app/datos" y haz un chown -R 1000:1000 datos.
+      - hispabot_datos:/app/datos
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  hispabot_datos:
